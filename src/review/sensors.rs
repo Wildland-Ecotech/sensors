@@ -19,6 +19,11 @@
 //! reading on its own, with its faulty readings listed and, in the review,
 //! linked to their lines in the history.
 //!
+//! On the live site, a sensor's newest readings turn yellow when it has
+//! posted none for over a minute, and red after five, saying for how long,
+//! so a sensor that has stopped is seen at once. The script keeps this up
+//! to date between reloads.
+//!
 //! The live site serves these pages and nothing else, without the
 //! downloads, with the newest period at `/` too. Showing the newest period,
 //! its page reloads itself every `FOLLOW_SECONDS` to show new readings.
@@ -575,23 +580,61 @@ fn newest(
 /// How long before `now` a time was, such as `just now`, `3 minutes ago`,
 /// `5 hours ago` or `2 days ago`.
 fn ago(now: i64, at: i64) -> String {
-    let minutes = (now - at).max(0) / MINUTE;
-    let (count, unit) = if minutes < 60 {
+    match whole_units(now - at) {
+        (0, _) => "just now".to_string(),
+        (1, unit) => format!("1 {unit} ago"),
+        (count, unit) => format!("{count} {unit}s ago"),
+    }
+}
+
+/// A length of time in whole minutes, or hours from one hour, or days from
+/// two days, with the unit's name.
+fn whole_units(ms: i64) -> (i64, &'static str) {
+    let minutes = ms.max(0) / MINUTE;
+    if minutes < 60 {
         (minutes, "minute")
     } else if minutes < 48 * 60 {
         (minutes / 60, "hour")
     } else {
         (minutes / (24 * 60), "day")
-    };
-    match count {
-        0 => "just now".to_string(),
-        1 => format!("1 {unit} ago"),
-        _ => format!("{count} {unit}s ago"),
+    }
+}
+
+/// How long the live site waits for a sensor's next reading before it
+/// warns, in yellow, and before it takes the sensor to have stopped, in
+/// red. Sensors post every 30 seconds.
+const LATE_AFTER: i64 = MINUTE;
+const STOPPED_AFTER: i64 = 5 * MINUTE;
+
+/// The class of a sensor's newest readings by their age: `late`, `stopped`,
+/// or none while readings are arriving.
+fn staleness(age: i64) -> Option<&'static str> {
+    if age > STOPPED_AFTER {
+        Some("stopped")
+    } else if age > LATE_AFTER {
+        Some("late")
+    } else {
+        None
+    }
+}
+
+/// How long a sensor on the live site has been silent, such as `No readings
+/// for 3 minutes`, or `just now` while readings are arriving. The script's
+/// `silence` says the same.
+fn silence(age: i64) -> String {
+    if age <= LATE_AFTER {
+        return "just now".to_string();
+    }
+    match whole_units(age) {
+        (1, unit) => format!("No readings for 1 {unit}"),
+        (count, unit) => format!("No readings for {count} {unit}s"),
     }
 }
 
 /// Each sensor's newest readings, with when they were taken.
-fn newest_readings(newest: &Newest) -> Markup {
+fn newest_readings(newest: &Newest, site: Site) -> Markup {
+    // Only the live site warns of silence: the review's logs are always old.
+    let live = site == Site::Live;
     let names: Vec<String> = newest
         .sensors
         .iter()
@@ -599,9 +642,14 @@ fn newest_readings(newest: &Newest) -> Markup {
         .collect();
     html! {
         @if !newest.sensors.is_empty() {
-            section.newest aria-label="Newest readings" {
+            // The time the page was built and each sensor's newest reading,
+            // for the script to keep the warnings up to date.
+            section.newest aria-label="Newest readings" data-now=[live.then_some(newest.now)] {
                 @for sensor in &newest.sensors {
-                    div.newest-sensor {
+                    @let age = newest.now - sensor.at;
+                    @let stale = if live { staleness(age) } else { None };
+                    div.newest-sensor.late[stale == Some("late")].stopped[stale == Some("stopped")]
+                        data-at=[live.then_some(sensor.at)] {
                         // Underlined in the sensor's color.
                         div class=(format!("newest-name s{}", slot_among(&names, &sensor.sensor))) {
                             (sensor_name(&sensor.sensor))
@@ -615,7 +663,12 @@ fn newest_readings(newest: &Newest) -> Markup {
                                 }
                             }
                         }
-                        p.newest-time { (sensor.local) " · " (ago(newest.now, sensor.at)) }
+                        p.newest-time {
+                            (sensor.local) " · "
+                            span.newest-age {
+                                @if live { (silence(age)) } @else { (ago(newest.now, sensor.at)) }
+                            }
+                        }
                     }
                 }
             }
@@ -681,7 +734,7 @@ fn page(
     html! {
         h1 { (HEADING) }
         (introduction(site))
-        (newest_readings(newest))
+        (newest_readings(newest, site))
         div.filters {
             div.range-rows {
                 div.range-row {

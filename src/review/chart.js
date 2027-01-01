@@ -11,6 +11,10 @@
 // before them to the one after, stretching the chart's scale while it shows
 // when they lie off it.
 //
+// On the live site, the newest readings say how long each sensor has been
+// silent, yellow after a minute and red after five. The page has this as it
+// was built, and the script keeps it up to date, every second.
+//
 // A page with data-refresh on its body, the live site's newest period,
 // reloads itself every so many seconds to show new readings, but waits
 // while a chart is pointed at or has focus, or the page is hidden.
@@ -399,6 +403,52 @@
     }
 
     document.querySelectorAll("figure.chart[data-points]").forEach(setUp);
+
+    // How long a sensor may be silent before its newest readings turn
+    // yellow, and red, in milliseconds. As LATE_AFTER and STOPPED_AFTER in
+    // sensors.rs.
+    var LATE_AFTER = 60000;
+    var STOPPED_AFTER = 300000;
+
+    // How long a sensor has been silent, as silence in sensors.rs says it.
+    function silence(age) {
+        if (age <= LATE_AFTER) {
+            return "just now";
+        }
+        var minutes = Math.floor(age / 60000);
+        var count = minutes;
+        var unit = "minute";
+        if (minutes >= 48 * 60) {
+            count = Math.floor(minutes / (24 * 60));
+            unit = "day";
+        } else if (minutes >= 60) {
+            count = Math.floor(minutes / 60);
+            unit = "hour";
+        }
+        return "No readings for " + count + " " + unit + (count === 1 ? "" : "s");
+    }
+
+    // The live site's newest readings, with the server's time when the page
+    // was built. Ages are counted from it, so a visitor's clock being wrong
+    // warns of nothing.
+    var newest = document.querySelector(".newest[data-now]");
+    if (newest) {
+        var built = Number(newest.dataset.now);
+        var loaded = performance.now();
+        var sensors = newest.querySelectorAll(".newest-sensor[data-at]");
+        window.setInterval(function () {
+            var now = built + (performance.now() - loaded);
+            sensors.forEach(function (sensor) {
+                var age = now - Number(sensor.dataset.at);
+                var text = sensor.querySelector(".newest-age");
+                sensor.classList.toggle("late", age > LATE_AFTER && age <= STOPPED_AFTER);
+                sensor.classList.toggle("stopped", age > STOPPED_AFTER);
+                if (text && text.textContent !== silence(age)) {
+                    text.textContent = silence(age);
+                }
+            });
+        }, 1000);
+    }
 
     var refresh = Number(document.body.dataset.refresh);
     if (refresh > 0) {

@@ -45,6 +45,8 @@
     --notice-background: rgba(46, 207, 158, 0.15);
     --error-background: rgba(255, 138, 128, 0.15);
     --danger: #ff8a80;
+    --caution: #ffd166;
+    --caution-background: rgba(255, 209, 102, 0.1);
     /* Sensor colors, in order, checked for color blindness and for contrast
        on the page background. */
     --series-1: #3987e5;
@@ -432,6 +434,27 @@ table.lines td.wrap {
     margin: 0;
     color: var(--muted);
     font-size: 14px;
+}
+
+/* On the live site, a sensor silent for over a minute, in the main site's
+   caution color, and for over five, in its error color. The words say so
+   too, so the color is not all that tells. */
+.newest-sensor.late {
+    border-color: var(--caution);
+    background: var(--caution-background);
+}
+
+.newest-sensor.late .newest-age {
+    color: var(--caution);
+}
+
+.newest-sensor.stopped {
+    border-color: var(--danger);
+    background: var(--error-background);
+}
+
+.newest-sensor.stopped .newest-age {
+    color: var(--danger);
 }
 
 /* The range links and the channel menu, in one row above the charts. */
