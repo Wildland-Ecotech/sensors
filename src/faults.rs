@@ -16,6 +16,10 @@
 //!
 //! Only measures with a rule are checked. Changing a rule takes effect after
 //! `sensors analyze --rebuild`.
+//!
+//! Warning levels are beside the rules: real readings that are dangerous,
+//! freezing and heat, which charts mark with a line when readings reach
+//! them. They leave nothing out.
 
 /// What a measure can plausibly be, and how far a reading may jump away from
 /// its neighbors and back.
@@ -42,6 +46,54 @@ pub fn rule(measure: &str) -> Option<Rule> {
             spike: 15.0,
         }),
         _ => None,
+    }
+}
+
+/// A level of a measure that is dangerous to be past, which charts mark
+/// with a line.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Warning {
+    /// For the line's class: `freezing` or `heat`.
+    pub name: &'static str,
+    pub level: f64,
+    /// Whether readings below the level are the dangerous ones, rather than
+    /// those above.
+    pub below: bool,
+    /// What the line is, before its level, such as `Freezing: readings
+    /// below`.
+    pub explains: &'static str,
+}
+
+impl Warning {
+    /// Whether readings from `low` to `high` are past the level.
+    pub fn reached(&self, low: f64, high: f64) -> bool {
+        if self.below {
+            low < self.level
+        } else {
+            high > self.level
+        }
+    }
+}
+
+/// The warning levels of a measure, lowest first.
+pub fn warnings(measure: &str) -> &'static [Warning] {
+    match measure {
+        // °F: water freezes below 32, and plants and people suffer above 100.
+        "temp" => &[
+            Warning {
+                name: "freezing",
+                level: 32.0,
+                below: true,
+                explains: "Freezing: readings below",
+            },
+            Warning {
+                name: "heat",
+                level: 100.0,
+                below: false,
+                explains: "Heat warning: readings above",
+            },
+        ],
+        _ => &[],
     }
 }
 
@@ -139,6 +191,21 @@ mod tests {
         high: 140.0,
         spike: 10.0,
     };
+
+    #[test]
+    fn warns_of_freezing_and_heat() {
+        let [freezing, heat] = warnings("temp") else {
+            panic!("temperature has two warning levels");
+        };
+        assert_eq!((freezing.name, freezing.level), ("freezing", 32.0));
+        assert_eq!((heat.name, heat.level), ("heat", 100.0));
+        // Past a level, not at it.
+        assert!(freezing.reached(31.9, 60.0));
+        assert!(!freezing.reached(32.0, 60.0));
+        assert!(heat.reached(60.0, 100.1));
+        assert!(!heat.reached(60.0, 100.0));
+        assert!(warnings("humid").is_empty());
+    }
 
     /// Readings 30 seconds apart.
     fn every_30s(values: &[f64]) -> Vec<(i64, f64)> {

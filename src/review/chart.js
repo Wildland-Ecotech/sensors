@@ -1,14 +1,22 @@
 // Hover tooltips for the charts on the sensors page. The charts, their
 // legends and the tables under them work without this script. It adds a
 // crosshair that snaps to the nearest point and a tooltip with every
-// sensor's value there, and any faulty readings left out of it, following
+// sensor's value there, each earlier period's value when the chart compares
+// them, with how much higher or lower the sensor is now, and any faulty
+// readings left out of it, following
 // the pointer, or the arrow keys once a chart has focus. A chart that zooms
 // opens the period one step in where it is clicked, or at the point shown
-// when Enter is pressed; its fault marks and times are links of their own.
+// when Enter is pressed: the calendar period holding that time, or the
+// rolling one around it. Its fault marks and times are links of their own,
+// and the levels of its warning lines explain themselves, without it.
 // Hovering or focusing a fault mark draws its faulty readings into the
 // chart as a dashed red line through their values, from the line's point
 // before them to the one after, stretching the chart's scale while it shows
 // when they lie off it.
+//
+// On the live site, the newest readings say how long each sensor has been
+// silent, yellow after a minute and red after five. The page has this as it
+// was built, and the script keeps it up to date, every second.
 //
 // A page with data-refresh on its body, the live site's newest period,
 // reloads itself every so many seconds to show new readings, but waits
@@ -19,8 +27,10 @@
     // Pixels between the crosshair and the tooltip.
     var GAP = 10;
 
-    // The date in a chart's data-zoom to replace with the one to zoom to.
+    // The date in a chart's data-zoom to replace with the one to zoom to,
+    // or, for a rolling period, the date and time to zoom in around.
     var ZOOM_DATE = "0001-01-01";
+    var ZOOM_TIME = "0001-01-01T00:00:00";
 
     var SVG = "http://www.w3.org/2000/svg";
 
@@ -60,6 +70,19 @@
     // The date of a time, as the logs show times, like YYYY-MM-DD.
     function dateOf(at) {
         return new Date(at).toISOString().slice(0, 10);
+    }
+
+    // A time, as the logs show times, like YYYY-MM-DDTHH:MM:SS.
+    function timeOf(at) {
+        return new Date(at).toISOString().slice(0, 19);
+    }
+
+    // How a sensor's value now differs from an earlier period's.
+    function changeWords(change) {
+        if (change === 0) {
+            return "same now";
+        }
+        return "now " + format(Math.abs(change)) + (change > 0 ? " higher" : " lower");
     }
 
     function format(value, unit) {
@@ -155,10 +178,18 @@
         var start = Number(figure.dataset.start);
         var end = Number(figure.dataset.end);
 
-        // Opens the period one step in that holds a place across the plot.
+        // Opens the period one step in that holds a place across the plot,
+        // or is around it. The time is looked for first, since it starts
+        // with the date.
         function zoomTo(fraction) {
-            if (zoom) {
-                window.location.href = zoom.replace(ZOOM_DATE, dateOf(start + fraction * (end - start)));
+            if (!zoom) {
+                return;
+            }
+            var at = start + fraction * (end - start);
+            if (zoom.indexOf(ZOOM_TIME) !== -1) {
+                window.location.href = zoom.replace(ZOOM_TIME, timeOf(at));
+            } else {
+                window.location.href = zoom.replace(ZOOM_DATE, dateOf(at));
             }
         }
 
@@ -177,11 +208,20 @@
                 var found = readingNear(series, data.x, index, data.near || 0);
                 if (found >= 0) {
                     var row = element("div", "tooltip-row");
+                    // An earlier period's key is dashed, as its line is.
+                    var key = "line-key s" + series.slot;
+                    if (series.ago) {
+                        key += " compared ago-" + series.ago;
+                    }
                     row.append(
-                        element("span", "line-key s" + series.slot),
+                        element("span", key),
                         element("strong", "", format(series.mean[found], data.unit)),
                         element("span", "muted", series.name)
                     );
+                    var change = series.change ? series.change[found] : null;
+                    if (change !== null && change !== undefined) {
+                        row.append(element("span", "tooltip-change", changeWords(change)));
+                    }
                     var low = series.low[found];
                     var high = series.high[found];
                     if (low !== null && high !== null && low !== high) {
@@ -225,6 +265,11 @@
         }
 
         plot.addEventListener("pointermove", function (event) {
+            // A warning line's level explains itself, without the tooltip.
+            if (event.target.closest(".warning-level")) {
+                hide();
+                return;
+            }
             var box = plot.getBoundingClientRect();
             if (box.width > 0) {
                 show(nearest(data.x, (event.clientX - box.left) / box.width));
@@ -232,8 +277,9 @@
         });
         plot.addEventListener("pointerleave", hide);
         plot.addEventListener("click", function (event) {
-            // Fault marks link to close-ups of their own.
-            if (event.target.closest("a")) {
+            // Fault marks link to close-ups of their own, and a warning
+            // line's level only explains the line.
+            if (event.target.closest("a, .warning-level")) {
                 return;
             }
             var box = plot.getBoundingClientRect();
@@ -364,6 +410,9 @@
         });
 
         plot.addEventListener("keydown", function (event) {
+            if (event.target.closest(".warning-level")) {
+                return;
+            }
             var last = data.x.length - 1;
             var moves = {
                 ArrowLeft: current - 1,
@@ -383,6 +432,52 @@
     }
 
     document.querySelectorAll("figure.chart[data-points]").forEach(setUp);
+
+    // How long a sensor may be silent before its newest readings turn
+    // yellow, and red, in milliseconds. As LATE_AFTER and STOPPED_AFTER in
+    // sensors.rs.
+    var LATE_AFTER = 60000;
+    var STOPPED_AFTER = 300000;
+
+    // How long a sensor has been silent, as silence in sensors.rs says it.
+    function silence(age) {
+        if (age <= LATE_AFTER) {
+            return "just now";
+        }
+        var minutes = Math.floor(age / 60000);
+        var count = minutes;
+        var unit = "minute";
+        if (minutes >= 48 * 60) {
+            count = Math.floor(minutes / (24 * 60));
+            unit = "day";
+        } else if (minutes >= 60) {
+            count = Math.floor(minutes / 60);
+            unit = "hour";
+        }
+        return "No readings for " + count + " " + unit + (count === 1 ? "" : "s");
+    }
+
+    // The live site's newest readings, with the server's time when the page
+    // was built. Ages are counted from it, so a visitor's clock being wrong
+    // warns of nothing.
+    var newest = document.querySelector(".newest[data-now]");
+    if (newest) {
+        var built = Number(newest.dataset.now);
+        var loaded = performance.now();
+        var sensors = newest.querySelectorAll(".newest-sensor[data-at]");
+        window.setInterval(function () {
+            var now = built + (performance.now() - loaded);
+            sensors.forEach(function (sensor) {
+                var age = now - Number(sensor.dataset.at);
+                var text = sensor.querySelector(".newest-age");
+                sensor.classList.toggle("late", age > LATE_AFTER && age <= STOPPED_AFTER);
+                sensor.classList.toggle("stopped", age > STOPPED_AFTER);
+                if (text && text.textContent !== silence(age)) {
+                    text.textContent = silence(age);
+                }
+            });
+        }, 1000);
+    }
 
     var refresh = Number(document.body.dataset.refresh);
     if (refresh > 0) {

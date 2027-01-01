@@ -6,7 +6,15 @@
 //! title. In a close-up of every reading, spikes are drawn as red dots at
 //! their values instead.
 //!
-//! A chart can zoom: the times below it link to the period one step in, and
+//! A chart marks the warning levels its readings are past, freezing and
+//! heat, with a dashed line across it that explains itself when pointed at.
+//!
+//! A chart can compare: earlier periods are drawn over its own as dashed
+//! lines in each sensor's color, fainter the earlier they are, moved along
+//! to start where the chart does.
+//!
+//! A chart can zoom: the times below it link to the period one step in,
+//! holding or around each time, and
 //! each fault mark to a close-up around it. Each edge mark carries its faulty
 //! readings in `data-faults`, for the script to draw them into the chart
 //! while the mark is hovered or focused. They need no script. `chart.js`
@@ -25,8 +33,8 @@ use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime};
 use maud::{Markup, html};
 use serde_json::json;
 
-use crate::faults::Reason;
-use crate::graphs::{DAY, Graph, Line, MINUTE, Measure, Point, date_of, decimal, time_text};
+use crate::faults::{Reason, Warning, warnings};
+use crate::graphs::{DAY, Graph, Line, MINUTE, Measure, Point, decimal, midnight, time_text};
 use crate::readings::HOUR;
 
 /// The SVG's drawing space, stretched to the plot's box.
@@ -38,16 +46,50 @@ const SLOTS: usize = 8;
 /// The most time ticks along the bottom.
 const MAX_TICKS: usize = 8;
 
+/// An earlier period drawn over a chart's own, to compare them.
+pub struct Compared {
+    /// What it is, such as `1 day earlier` or `October 2026`.
+    pub label: String,
+    /// How much later it is drawn than it was, in milliseconds: from its
+    /// start to the start of the period the chart shows.
+    pub shift: i64,
+    /// Its readings, with points as long as the chart's.
+    pub graph: Graph,
+}
+
+impl Compared {
+    /// Its lines of a measure.
+    pub fn lines(&self, measure: &str) -> &[Line] {
+        self.graph
+            .measures
+            .iter()
+            .find(|each| each.measure == measure)
+            .map(|each| each.lines.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Its line of a sensor's measure, if it has one.
+    pub fn line(&self, measure: &str, sensor: &str) -> Option<&Line> {
+        self.lines(measure)
+            .iter()
+            .find(|line| line.sensor == sensor)
+    }
+}
+
 /// What a chart offers besides its lines.
 pub struct Options<'a> {
     /// Flag faulty readings.
     pub faults: bool,
-    /// The address of the period one step in holding a date, for clicks and
-    /// the times below; `None` at the last step.
-    pub zoom: Option<&'a dyn Fn(NaiveDate) -> String>,
+    /// The address of the period one step in holding, or around, a time, as
+    /// the logs show it, for clicks and the times below; `None` at the last
+    /// step. The address holds the time as a date, or as a date and time
+    /// such as `2026-11-03T13:47:13`, which the script replaces.
+    pub zoom: Option<&'a dyn Fn(i64) -> String>,
     /// The address of a close-up around a time, as the logs show it, for
     /// the fault marks.
     pub close_up: Option<&'a dyn Fn(i64) -> String>,
+    /// Earlier periods to draw over its own, the latest first.
+    pub compared: &'a [Compared],
 }
 
 impl Options<'_> {
@@ -57,6 +99,7 @@ impl Options<'_> {
             faults,
             zoom: None,
             close_up: None,
+            compared: &[],
         }
     }
 }
@@ -246,17 +289,37 @@ pub fn chart(graph: &Graph, measure: &Measure, options: &Options<'_>) -> Markup 
             .copied()
     };
     let points = || measure.lines.iter().flat_map(|line| &line.points);
+    // Earlier periods are drawn as their means, which count towards the
+    // axis too.
+    let compared = options.compared;
+    let earlier: Vec<f64> = compared
+        .iter()
+        .flat_map(|each| each.lines(&measure.measure))
+        .flat_map(|line| &line.points)
+        .map(Point::mean)
+        .collect();
     let low = points()
         .map(|point| point.low)
         .chain(dots())
+        .chain(earlier.iter().copied())
         .fold(f64::INFINITY, f64::min);
     let high = points()
         .map(|point| point.high)
         .chain(dots())
+        .chain(earlier.iter().copied())
         .fold(f64::NEG_INFINITY, f64::max);
     if !low.is_finite() || !high.is_finite() {
         return html! { p { "No " (name.to_lowercase()) " readings in this period." } };
     }
+    // The warning levels the lines, bands or dots are past. The axis
+    // reaches each, so its line shows even when every reading is past it.
+    let reached: Vec<&Warning> = warnings(&measure.measure)
+        .iter()
+        .filter(|warning| warning.reached(low, high))
+        .collect();
+    let (low, high) = reached.iter().fold((low, high), |(low, high), warning| {
+        (low.min(warning.level), high.max(warning.level))
+    });
     let (values, decimals) = value_ticks(low, high);
     let scale = Scale {
         start: graph.start,
@@ -266,14 +329,18 @@ pub fn chart(graph: &Graph, measure: &Measure, options: &Options<'_>) -> Markup 
     };
     let middle = (scale.low + scale.high) / 2.0;
     let zoom = options.zoom;
-    // The address of a period one step in, at a date the script replaces.
+    // The address of a period one step in, at a time the script replaces.
     let zoom_template = zoom
         .zip(NaiveDate::from_ymd_opt(1, 1, 1))
-        .map(|(zoom, sentinel)| zoom(sentinel));
+        .map(|(zoom, sentinel)| zoom(midnight(sentinel)));
     let label = format!(
-        "{name} from {} to {}: {}",
+        "{name} from {} to {}: {}{}",
         time_text(graph.start, false),
         time_text(graph.end, false),
+        reached
+            .iter()
+            .map(|warning| format!("{}. ", warning_text(warning, unit)))
+            .collect::<String>(),
         measure
             .lines
             .iter()
@@ -290,14 +357,20 @@ pub fn chart(graph: &Graph, measure: &Measure, options: &Options<'_>) -> Markup 
             .join(", ")
     );
     html! {
-        figure.chart data-points=(points_json(graph, measure, unit, &groups, &scale))
+        figure.chart data-points=(points_json(graph, measure, unit, &groups, &scale, compared))
             data-zoom=[zoom_template] data-start=(graph.start) data-end=(graph.end) {
-            @if measure.lines.len() > 1 || !groups.is_empty() {
+            @if measure.lines.len() > 1 || !groups.is_empty() || !compared.is_empty() {
                 div.chart-legend {
                     @for line in &measure.lines {
                         span.legend-item {
                             span class=(format!("line-key s{}", slot(graph, &line.sensor))) {}
                             (sensor_name(&line.sensor))
+                        }
+                    }
+                    @for (age, each) in compared.iter().enumerate() {
+                        span.legend-item {
+                            span class=(format!("line-key compared ago-{}", age + 1)) {}
+                            (each.label)
                         }
                     }
                     @if !groups.is_empty() {
@@ -326,12 +399,45 @@ pub fn chart(graph: &Graph, measure: &Measure, options: &Options<'_>) -> Markup 
                         }
                         // The script rescales this while it draws faults off the axis.
                         g.data {
+                            @for warning in &reached {
+                                line class=(format!("warning {}", warning.name)) x1="0" x2="1000"
+                                    y1=(format!("{:.1}", scale.y(warning.level)))
+                                    y2=(format!("{:.1}", scale.y(warning.level))) {}
+                            }
+                            // Earlier periods under the chart's own lines, the
+                            // earliest at the bottom, each moved along to
+                            // start where the chart does.
+                            @for (age, each) in compared.iter().enumerate().rev() {
+                                @let moved = Scale {
+                                    start: graph.start - each.shift,
+                                    end: graph.end - each.shift,
+                                    low: scale.low,
+                                    high: scale.high,
+                                };
+                                @for line in each.lines(&measure.measure) {
+                                    @let earlier = paths(line, graph.point_size, graph.gap, &moved);
+                                    path d=(earlier.line) class=(format!(
+                                        "line compared ago-{} s{}",
+                                        age + 1,
+                                        slot(graph, &line.sensor)
+                                    )) {}
+                                }
+                            }
                             @for line in &measure.lines {
                                 @let paths = paths(line, graph.point_size, graph.gap, &scale);
                                 @let slot = slot(graph, &line.sensor);
                                 path class=(format!("band s{slot}")) d=(paths.band) {}
                                 path class=(format!("line s{slot}")) d=(paths.line) {}
                             }
+                        }
+                    }
+                    // Each warning line's level, at its left end, which
+                    // explains the line when pointed at or focused.
+                    @for warning in &reached {
+                        span class=(format!("warning-level {}", warning.name)) tabindex="0"
+                            style=(format!("top: {:.2}%", scale.y(warning.level) / SIZE * 100.0)) {
+                            (decimal(warning.level)) @if !unit.is_empty() { " " (unit) }
+                            span.warning-tip role="tooltip" { (warning_text(warning, unit)) }
                         }
                     }
                     @if !groups.is_empty() {
@@ -380,13 +486,36 @@ pub fn chart(graph: &Graph, measure: &Measure, options: &Options<'_>) -> Markup 
                     @for (at, text) in time_ticks(graph.start, graph.end) {
                         @let style = format!("left: {:.2}%", scale.x(at) / SIZE * 100.0);
                         @match zoom {
-                            Some(zoom) => a style=(style) href=(zoom(date_of(at))) { (text) },
+                            Some(zoom) => a style=(style) href=(zoom(at)) { (text) },
                             None => span style=(style) aria-hidden="true" { (text) },
                         }
                     }
                 }
             }
         }
+    }
+}
+
+/// The mean of a line's point nearest a time, when one is within `within`
+/// milliseconds of it.
+fn mean_near(line: &Line, at: i64, within: i64) -> Option<f64> {
+    let after = line.points.partition_point(|point| point.at < at);
+    [after.checked_sub(1), Some(after)]
+        .into_iter()
+        .flatten()
+        .filter_map(|i| line.points.get(i))
+        .filter(|point| (point.at - at).abs() <= within)
+        .min_by_key(|point| (point.at - at).abs())
+        .map(Point::mean)
+}
+
+/// What a warning line is, such as `Freezing: readings below 32 °F`.
+fn warning_text(warning: &Warning, unit: &str) -> String {
+    let level = decimal(warning.level);
+    if unit.is_empty() {
+        format!("{} {level}", warning.explains)
+    } else {
+        format!("{} {level} {unit}", warning.explains)
     }
 }
 
@@ -476,6 +605,7 @@ fn points_json(
     unit: &str,
     groups: &[FaultGroup],
     axis: &Scale,
+    compared: &[Compared],
 ) -> String {
     let scale = Scale {
         start: graph.start,
@@ -489,6 +619,16 @@ fn points_json(
     }
     for group in groups {
         index.insert(group.at, 0);
+    }
+    // Earlier periods' points, at the times they are drawn at.
+    for each in compared {
+        for point in each
+            .lines(&measure.measure)
+            .iter()
+            .flat_map(|line| &line.points)
+        {
+            index.insert(point.at + each.shift, 0);
+        }
     }
     for (i, slot) in index.values_mut().enumerate() {
         *slot = i;
@@ -511,6 +651,37 @@ fn points_json(
             (scale.x(middle) / SIZE * 10_000.0).round() / 10_000.0
         })
         .collect();
+    // How near a point of the chart's own must be to an earlier period's for
+    // their difference: the same point, or with every reading on its own,
+    // the reading within a minute.
+    let within = if graph.point_size < MINUTE { MINUTE } else { 0 };
+    let earlier = compared.iter().enumerate().flat_map(|(age, each)| {
+        let index = &index;
+        each.lines(&measure.measure).iter().map(move |line| {
+            let mut mean: Vec<Option<f64>> = vec![None; index.len()];
+            let mut change: Vec<Option<f64>> = vec![None; index.len()];
+            let own = measure.lines.iter().find(|own| own.sensor == line.sensor);
+            for point in &line.points {
+                let at = point.at + each.shift;
+                let i = index[&at];
+                mean[i] = Some(round(point.mean()));
+                // How much higher the chart's own line is there now.
+                change[i] = own
+                    .and_then(|own| mean_near(own, at, within))
+                    .map(|now| round(now - point.mean()));
+            }
+            let none: Vec<Option<f64>> = vec![None; index.len()];
+            json!({
+                "name": format!("{}, {}", sensor_name(&line.sensor), each.label),
+                "slot": slot(graph, &line.sensor),
+                "ago": age + 1,
+                "mean": mean,
+                "low": none,
+                "high": none,
+                "change": change,
+            })
+        })
+    });
     let series: Vec<serde_json::Value> = measure
         .lines
         .iter()
@@ -538,6 +709,7 @@ fn points_json(
                 "faults": faults,
             })
         })
+        .chain(earlier)
         .collect();
     json!({
         "times": times,
@@ -685,7 +857,7 @@ fn naive(at: i64) -> NaiveDateTime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::graphs::Fault;
+    use crate::graphs::{Fault, date_of};
 
     /// Milliseconds for a time on a day of November 2026.
     fn nov(day: u32, hour: u32, minute: u32) -> i64 {
@@ -848,6 +1020,119 @@ mod tests {
         );
     }
 
+    fn line(sensor: &str, points: Vec<Point>) -> Line {
+        Line {
+            sensor: sensor.into(),
+            points,
+            faults: vec![],
+            latest: None,
+        }
+    }
+
+    #[test]
+    fn marks_the_warning_levels_readings_are_past() {
+        let drawn = |low: f64, high: f64| {
+            let graph = graph(vec![line(
+                "inside",
+                vec![point(nov(3, 0, 0), low), point(nov(3, 1, 0), high)],
+            )]);
+            chart(&graph, &graph.measures[0], &Options::flags(true)).into_string()
+        };
+
+        // Between the levels, no lines.
+        let mild = drawn(50.0, 60.0);
+        assert!(!mild.contains("warning"));
+
+        // A band reaching below freezing: 30 is drawn from 29 to 31.
+        let cold = drawn(30.0, 60.0);
+        assert!(cold.contains(r#"<line class="warning freezing" x1="0" x2="1000""#));
+        assert!(cold.contains(r#"<span class="warning-level freezing" tabindex="0""#));
+        assert!(cold.contains(
+            r#"<span class="warning-tip" role="tooltip">Freezing: readings below 32 °F</span>"#
+        ));
+        assert!(!cold.contains("warning heat"));
+        assert!(cold.contains("10:00: Freezing: readings below 32 °F. inside 29 to 61"));
+
+        // A band reaching above 100: 99.5 is drawn up to 100.5.
+        let hot = drawn(60.0, 99.5);
+        assert!(hot.contains(r#"<line class="warning heat" x1="0" x2="1000""#));
+        assert!(hot.contains("Heat warning: readings above 100 °F"));
+        assert!(!hot.contains("warning freezing"));
+
+        // With every reading below freezing, the axis reaches up to the
+        // level, so its line still shows.
+        let frozen = drawn(10.0, 20.0);
+        assert!(frozen.contains(r#"<line class="warning freezing""#));
+        assert!(frozen.contains(">35</span>"));
+
+        // Other measures have no levels.
+        let humid = Graph {
+            measures: vec![Measure {
+                measure: "humid".into(),
+                lines: vec![line("inside", vec![point(nov(3, 0, 0), 20.0)])],
+            }],
+            ..graph(vec![])
+        };
+        let html = chart(&humid, &humid.measures[0], &Options::flags(true)).into_string();
+        assert!(!html.contains("warning"));
+    }
+
+    #[test]
+    fn draws_earlier_periods_as_dashed_lines_with_their_differences() {
+        let graph = graph(vec![line(
+            "inside",
+            vec![point(nov(3, 0, 0), 50.0), point(nov(3, 1, 0), 60.0)],
+        )]);
+        // The day before, moved a day along.
+        let compared = [Compared {
+            label: "1 day earlier".into(),
+            shift: DAY,
+            graph: Graph {
+                start: nov(2, 0, 0),
+                end: nov(2, 10, 0),
+                ..self::graph(vec![line(
+                    "inside",
+                    vec![point(nov(2, 0, 0), 40.0), point(nov(2, 1, 0), 70.0)],
+                )])
+            },
+        }];
+        let options = Options {
+            faults: true,
+            zoom: None,
+            close_up: None,
+            compared: &compared,
+        };
+        let html = chart(&graph, &graph.measures[0], &options).into_string();
+        assert!(html.contains(r#"<span class="line-key compared ago-1"></span>1 day earlier"#));
+        // Under the hours it is compared with, in its sensor's color.
+        assert!(html.contains(r#"<path d="M50.0,"#));
+        assert!(html.contains(r#"class="line compared ago-1 s1""#));
+        // The axis holds its values too.
+        assert!(html.contains(">40</span>") && html.contains(">70</span>"));
+        // For the tooltip: its values, and how much higher the chart's own
+        // line is now.
+        assert!(html.contains("&quot;name&quot;:&quot;inside, 1 day earlier&quot;"));
+        assert!(html.contains("&quot;ago&quot;:1"));
+        assert!(html.contains("&quot;mean&quot;:[40.0,70.0]"));
+        assert!(html.contains("&quot;change&quot;:[10.0,-10.0]"));
+
+        let plain = chart(&graph, &graph.measures[0], &Options::flags(true)).into_string();
+        assert!(!plain.contains("compared"));
+    }
+
+    #[test]
+    fn finds_the_point_nearest_a_time() {
+        let line = line(
+            "inside",
+            vec![point(nov(3, 0, 0), 50.0), point(nov(3, 1, 0), 60.0)],
+        );
+        assert_eq!(mean_near(&line, nov(3, 1, 0), 0), Some(60.0));
+        assert_eq!(mean_near(&line, nov(3, 0, 0) + 30_000, 0), None);
+        assert_eq!(mean_near(&line, nov(3, 0, 0) + 30_000, MINUTE), Some(50.0));
+        assert_eq!(mean_near(&line, nov(3, 0, 59), MINUTE), Some(60.0));
+        assert_eq!(mean_near(&line, nov(3, 5, 0), MINUTE), None);
+    }
+
     #[test]
     fn flags_faulty_readings_at_the_edge_they_lie_beyond() {
         let fault = |at: i64, value: f64, reason: &str| Fault {
@@ -897,12 +1182,13 @@ mod tests {
             latest: None,
         };
         let graph = graph(vec![line]);
-        let zoom = |date: NaiveDate| format!("/zoom?at={date}");
+        let zoom = |at: i64| format!("/zoom?at={}", date_of(at));
         let close_up = |at: i64| format!("/close-up?at={}", time_text(at, true));
         let options = Options {
             faults: true,
             zoom: Some(&zoom),
             close_up: Some(&close_up),
+            compared: &[],
         };
         let html = chart(&graph, &graph.measures[0], &options).into_string();
         assert!(html.contains(r#"data-zoom="/zoom?at=0001-01-01""#));

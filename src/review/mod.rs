@@ -7,6 +7,10 @@
 //! else: no History, which would show everything said in the channels, and
 //! no Analyze, which it does by itself. See [`Site`].
 //!
+//! Pages look like the main website, wildland.eco: its colors in
+//! `style.css` and its fonts, built in from `fonts/` and served under
+//! `/fonts/`.
+//!
 //! Pages are built on the server with maud and use plain HTML forms, so
 //! everything works without JavaScript. The only script is `chart.js`, which
 //! adds hover tooltips to the charts. A form posts to an action, which
@@ -30,10 +34,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use axum::Router;
-use axum::extract::State;
+use axum::extract::{Path as AxumPath, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use chrono_tz::Tz;
 use maud::Markup;
 use rusqlite::Connection;
 use serde::Deserialize;
@@ -44,6 +49,23 @@ use crate::live::Status;
 
 const STYLE: &str = include_str!("style.css");
 const CHART_SCRIPT: &str = include_str!("chart.js");
+
+/// The main website's fonts, by the names `style.css` asks for them under
+/// `/fonts/`.
+const FONTS: [(&str, &[u8]); 3] = [
+    (
+        "RedHatDisplay-Bold.woff",
+        include_bytes!("fonts/RedHatDisplay-Bold.woff"),
+    ),
+    (
+        "ClashDisplay-Semibold.woff",
+        include_bytes!("fonts/ClashDisplay-Semibold.woff"),
+    ),
+    (
+        "Satoshi-Medium.woff",
+        include_bytes!("fonts/Satoshi-Medium.woff"),
+    ),
+];
 
 /// Which pages a server shows, and to whom.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +84,38 @@ static SITE: OnceLock<Site> = OnceLock::new();
 /// The site this process serves: the review until a live site starts.
 fn site() -> Site {
     SITE.get().copied().unwrap_or(Site::Review)
+}
+
+/// The time zone the live site's logs are in, set once when it starts.
+/// The review, which reads logs from anywhere, has none.
+static ZONE: OnceLock<Tz> = OnceLock::new();
+
+/// What people call the live site's time zone, such as `Mountain Time`, or
+/// `None` in the review.
+fn zone_name() -> Option<String> {
+    ZONE.get().map(|zone| zone_words(zone.name()))
+}
+
+/// What people call a time zone: `Mountain Time` for `America/Denver`, and
+/// for zones without a name here, their place, such as `Berlin time`.
+fn zone_words(name: &str) -> String {
+    let known = match name {
+        "America/New_York" | "America/Detroit" | "America/Toronto" => "Eastern Time",
+        "America/Chicago" | "America/Winnipeg" => "Central Time",
+        "America/Denver" | "America/Boise" | "America/Phoenix" | "America/Edmonton" => {
+            "Mountain Time"
+        }
+        "America/Los_Angeles" | "America/Vancouver" => "Pacific Time",
+        "America/Anchorage" => "Alaska Time",
+        "Pacific/Honolulu" => "Hawaii Time",
+        "UTC" | "Etc/UTC" => "UTC",
+        _ => "",
+    };
+    if !known.is_empty() {
+        return known.to_string();
+    }
+    let place = name.rsplit('/').next().unwrap_or(name).replace('_', " ");
+    format!("{place} time")
 }
 
 #[derive(Clone)]
@@ -95,6 +149,7 @@ pub fn run(db_path: &Path, port: u16) -> db::Result<()> {
         .merge(analyze::routes())
         .route("/style.css", get(style))
         .route("/chart.js", get(chart_script))
+        .route("/fonts/{name}", get(font))
         .fallback(not_found)
         .with_state(app);
 
@@ -118,9 +173,16 @@ pub fn run(db_path: &Path, port: u16) -> db::Result<()> {
 /// Serves the live site on `listener` until the process is stopped: the
 /// Sensors pages, with the newest period at `/` too, and `/up` for the
 /// health check, answering 200 while `status` says `sensors live` is in its
-/// channels. The database must exist.
-pub async fn serve_live(listener: TcpListener, db_path: PathBuf, status: Status) -> io::Result<()> {
+/// channels. Pages name `zone`, the time zone its logs are in. The database
+/// must exist.
+pub async fn serve_live(
+    listener: TcpListener,
+    db_path: PathBuf,
+    status: Status,
+    zone: Tz,
+) -> io::Result<()> {
     let _ = SITE.set(Site::Live);
+    let _ = ZONE.set(zone);
     let app = App {
         db: Arc::new(db_path),
         status: Some(status),
@@ -130,6 +192,7 @@ pub async fn serve_live(listener: TcpListener, db_path: PathBuf, status: Status)
         .route("/up", get(up))
         .route("/style.css", get(style))
         .route("/chart.js", get(chart_script))
+        .route("/fonts/{name}", get(font))
         .fallback(not_found)
         .with_state(app);
     axum::serve(listener, router).await
@@ -245,6 +308,21 @@ async fn chart_script() -> impl IntoResponse {
     )
 }
 
+/// A font of the main website. Browsers keep it for a week.
+async fn font(AxumPath(name): AxumPath<String>) -> Response {
+    match FONTS.iter().find(|(known, _)| *known == name) {
+        Some((_, bytes)) => (
+            [
+                (header::CONTENT_TYPE, "font/woff"),
+                (header::CACHE_CONTROL, "public, max-age=604800"),
+            ],
+            *bytes,
+        )
+            .into_response(),
+        None => PageError::not_found("There is no font here.").into_response(),
+    }
+}
+
 async fn not_found() -> PageError {
     PageError::not_found("There is no page here.")
 }
@@ -268,6 +346,33 @@ mod tests {
         );
         status.set_connected(true);
         assert_eq!(up(State(app)).await.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn names_time_zones_as_people_do() {
+        assert_eq!(zone_words("America/Denver"), "Mountain Time");
+        assert_eq!(zone_words("America/Los_Angeles"), "Pacific Time");
+        assert_eq!(zone_words("UTC"), "UTC");
+        // Zones without a name here go by their place.
+        assert_eq!(zone_words("Europe/Berlin"), "Berlin time");
+        assert_eq!(
+            zone_words("America/Argentina/Buenos_Aires"),
+            "Buenos Aires time"
+        );
+    }
+
+    #[tokio::test]
+    async fn serves_the_main_websites_fonts() {
+        for (name, _) in FONTS {
+            let answer = font(AxumPath(name.to_string())).await;
+            assert_eq!(answer.status(), StatusCode::OK, "{name}");
+            assert_eq!(
+                answer.headers()[header::CONTENT_TYPE].to_str().unwrap(),
+                "font/woff"
+            );
+        }
+        let missing = font(AxumPath("Other.woff".to_string())).await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
     }
 
     #[test]

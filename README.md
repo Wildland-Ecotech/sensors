@@ -20,10 +20,12 @@ running on a server.
 
 Early development. It imports irssi logs into the database, reads the
 sensor readings in them, flags faulty readings from hardware glitches, and
-shows them in a web interface: charts of each measure over a day, week,
-month, year or everything, with CSV downloads, and the raw log lines by day.
-`sensors live` follows the channel on IRC and graphs readings within
-seconds.
+shows them in a web interface styled like [wildland.eco](https://wildland.eco):
+charts of each measure over the past hour to the past 365 days, or a
+calendar day, week, month, year or everything, compared with earlier
+periods, with warning lines for freezing and heat, CSV downloads, and the
+raw log lines by day. `sensors live` follows the channel on IRC, graphs
+readings within seconds, and warns when a sensor stops posting.
 
 ## Install
 
@@ -89,7 +91,7 @@ server, see [Deploying](docs/deploying.md).
 - [Readings](docs/readings.md): which JSON lines are readings, markers,
   faulty readings, time zones and rebuilding.
 - [Reviewing in a browser](docs/review.md): the pages of `sensors review`,
-  and how the graphs and downloads work.
+  and how the graphs, comparisons, warning lines and downloads work.
 - [Live graphs](docs/live.md): the `sensors live` bot, its logs, and its
   site.
 - [Deploying](docs/deploying.md): running `sensors live` on a Wetfish

@@ -80,15 +80,25 @@ again later, once it has grown, and only the new lines are read.
 
 ## The live site
 
-The live site shows the Sensors pages, with the newest week at `/`, the
-close-ups, and the CSV downloads, and nothing else: no History, which would
-show everything said in the channels, and no Analyze, which the bot does
-by itself. Fault marks open close-ups as in the review, without links to
-the History. Its footer links to the source code, which the AGPL asks a
-site running it to offer.
+The live site shows the Sensors pages, with the past 24 hours at `/`, and
+the close-ups, and nothing else: no History, which would show everything
+said in the channels, no Analyze, which the bot does by itself, and no CSV
+downloads. Fault marks open close-ups as in the review, without links to
+the History. Under its heading it says what it is: live readings from the
+greenhouse, the prototype for a restoration-scale sensor network. Times are
+followed by the name of `--time-zone`, such as Mountain Time for
+`America/Denver`. Its footer links to the main website's donation page and
+to the source code, which the AGPL asks a site running it to offer.
 
-Each sensor's newest readings are at the top, with how long ago they were
-taken. A page showing the newest period reloads itself every 30 seconds to
+Each sensor's newest readings are at the top. While a sensor posts, they
+say "just now". A sensor that has posted nothing for over a minute turns
+yellow, and for over five minutes red, with how long it has been silent,
+such as "No readings for 3 minutes", so a sensor that has stopped is seen
+at once. Sensors post every 30 seconds, so one missed reading shows as
+yellow. The script keeps this up to date every second, counting from the
+server's clock; without it, a page shows how things were when it loaded.
+
+A page showing the newest period reloads itself every 30 seconds to
 show new readings, keeping its place on the page. Its script waits while a
 chart is pointed at or has focus, so a tooltip or fault preview is never
 cut short, and while the page is in a hidden tab. Without the script, it

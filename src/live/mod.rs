@@ -94,7 +94,12 @@ pub fn run(settings: Settings) -> db::Result<()> {
         );
 
         let status = Status::default();
-        let site = review::serve_live(listener, settings.db.clone(), status.clone());
+        let site = review::serve_live(
+            listener,
+            settings.db.clone(),
+            status.clone(),
+            settings.time_zone,
+        );
         tokio::select! {
             result = site => result.map_err(|err| format!("serving the live site: {err}"))?,
             () = irc::run(&settings, &mut logs, &analysis, &status, &mut shutdown) => {}
