@@ -6,7 +6,8 @@
 //! title. In a close-up of every reading, spikes are drawn as red dots at
 //! their values instead.
 //!
-//! A chart can zoom: the times below it link to the period one step in, and
+//! A chart can zoom: the times below it link to the period one step in,
+//! holding or around each time, and
 //! each fault mark to a close-up around it. Each edge mark carries its faulty
 //! readings in `data-faults`, for the script to draw them into the chart
 //! while the mark is hovered or focused. They need no script. `chart.js`
@@ -26,7 +27,7 @@ use maud::{Markup, html};
 use serde_json::json;
 
 use crate::faults::Reason;
-use crate::graphs::{DAY, Graph, Line, MINUTE, Measure, Point, date_of, decimal, time_text};
+use crate::graphs::{DAY, Graph, Line, MINUTE, Measure, Point, decimal, midnight, time_text};
 use crate::readings::HOUR;
 
 /// The SVG's drawing space, stretched to the plot's box.
@@ -42,9 +43,11 @@ const MAX_TICKS: usize = 8;
 pub struct Options<'a> {
     /// Flag faulty readings.
     pub faults: bool,
-    /// The address of the period one step in holding a date, for clicks and
-    /// the times below; `None` at the last step.
-    pub zoom: Option<&'a dyn Fn(NaiveDate) -> String>,
+    /// The address of the period one step in holding, or around, a time, as
+    /// the logs show it, for clicks and the times below; `None` at the last
+    /// step. The address holds the time as a date, or as a date and time
+    /// such as `2026-11-03T13:47:13`, which the script replaces.
+    pub zoom: Option<&'a dyn Fn(i64) -> String>,
     /// The address of a close-up around a time, as the logs show it, for
     /// the fault marks.
     pub close_up: Option<&'a dyn Fn(i64) -> String>,
@@ -266,10 +269,10 @@ pub fn chart(graph: &Graph, measure: &Measure, options: &Options<'_>) -> Markup 
     };
     let middle = (scale.low + scale.high) / 2.0;
     let zoom = options.zoom;
-    // The address of a period one step in, at a date the script replaces.
+    // The address of a period one step in, at a time the script replaces.
     let zoom_template = zoom
         .zip(NaiveDate::from_ymd_opt(1, 1, 1))
-        .map(|(zoom, sentinel)| zoom(sentinel));
+        .map(|(zoom, sentinel)| zoom(midnight(sentinel)));
     let label = format!(
         "{name} from {} to {}: {}",
         time_text(graph.start, false),
@@ -380,7 +383,7 @@ pub fn chart(graph: &Graph, measure: &Measure, options: &Options<'_>) -> Markup 
                     @for (at, text) in time_ticks(graph.start, graph.end) {
                         @let style = format!("left: {:.2}%", scale.x(at) / SIZE * 100.0);
                         @match zoom {
-                            Some(zoom) => a style=(style) href=(zoom(date_of(at))) { (text) },
+                            Some(zoom) => a style=(style) href=(zoom(at)) { (text) },
                             None => span style=(style) aria-hidden="true" { (text) },
                         }
                     }
@@ -685,7 +688,7 @@ fn naive(at: i64) -> NaiveDateTime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::graphs::Fault;
+    use crate::graphs::{Fault, date_of};
 
     /// Milliseconds for a time on a day of November 2026.
     fn nov(day: u32, hour: u32, minute: u32) -> i64 {
@@ -897,7 +900,7 @@ mod tests {
             latest: None,
         };
         let graph = graph(vec![line]);
-        let zoom = |date: NaiveDate| format!("/zoom?at={date}");
+        let zoom = |at: i64| format!("/zoom?at={}", date_of(at));
         let close_up = |at: i64| format!("/close-up?at={}", time_text(at, true));
         let options = Options {
             faults: true,

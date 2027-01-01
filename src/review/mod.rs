@@ -38,6 +38,7 @@ use axum::extract::{Path as AxumPath, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use chrono_tz::Tz;
 use maud::Markup;
 use rusqlite::Connection;
 use serde::Deserialize;
@@ -83,6 +84,38 @@ static SITE: OnceLock<Site> = OnceLock::new();
 /// The site this process serves: the review until a live site starts.
 fn site() -> Site {
     SITE.get().copied().unwrap_or(Site::Review)
+}
+
+/// The time zone the live site's logs are in, set once when it starts.
+/// The review, which reads logs from anywhere, has none.
+static ZONE: OnceLock<Tz> = OnceLock::new();
+
+/// What people call the live site's time zone, such as `Mountain Time`, or
+/// `None` in the review.
+fn zone_name() -> Option<String> {
+    ZONE.get().map(|zone| zone_words(zone.name()))
+}
+
+/// What people call a time zone: `Mountain Time` for `America/Denver`, and
+/// for zones without a name here, their place, such as `Berlin time`.
+fn zone_words(name: &str) -> String {
+    let known = match name {
+        "America/New_York" | "America/Detroit" | "America/Toronto" => "Eastern Time",
+        "America/Chicago" | "America/Winnipeg" => "Central Time",
+        "America/Denver" | "America/Boise" | "America/Phoenix" | "America/Edmonton" => {
+            "Mountain Time"
+        }
+        "America/Los_Angeles" | "America/Vancouver" => "Pacific Time",
+        "America/Anchorage" => "Alaska Time",
+        "Pacific/Honolulu" => "Hawaii Time",
+        "UTC" | "Etc/UTC" => "UTC",
+        _ => "",
+    };
+    if !known.is_empty() {
+        return known.to_string();
+    }
+    let place = name.rsplit('/').next().unwrap_or(name).replace('_', " ");
+    format!("{place} time")
 }
 
 #[derive(Clone)]
@@ -140,9 +173,16 @@ pub fn run(db_path: &Path, port: u16) -> db::Result<()> {
 /// Serves the live site on `listener` until the process is stopped: the
 /// Sensors pages, with the newest period at `/` too, and `/up` for the
 /// health check, answering 200 while `status` says `sensors live` is in its
-/// channels. The database must exist.
-pub async fn serve_live(listener: TcpListener, db_path: PathBuf, status: Status) -> io::Result<()> {
+/// channels. Pages name `zone`, the time zone its logs are in. The database
+/// must exist.
+pub async fn serve_live(
+    listener: TcpListener,
+    db_path: PathBuf,
+    status: Status,
+    zone: Tz,
+) -> io::Result<()> {
     let _ = SITE.set(Site::Live);
+    let _ = ZONE.set(zone);
     let app = App {
         db: Arc::new(db_path),
         status: Some(status),

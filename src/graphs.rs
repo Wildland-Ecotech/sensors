@@ -1,6 +1,7 @@
-//! Graphs: one channel's readings over a calendar period, averaged into
-//! points, and the same as CSV. A period is a day, a Monday to Sunday week,
-//! a month or a year, as the logs show times, or everything.
+//! Graphs: one channel's readings over a period, averaged into points, and
+//! the same as CSV. A period is a rolling one, the hour, 24 or 72 hours, or
+//! 7, 30 or 365 days up to a time, or a calendar one, a day, a Monday to
+//! Sunday week, a month or a year, as the logs show times, or everything.
 //!
 //! Every nick that posted to a channel counts as the same device, since a
 //! device that reconnects often comes back under a fallback nick such as
@@ -16,7 +17,8 @@
 //!
 //! Faulty readings, as the `faults` module finds them, are left out of every
 //! point, and kept beside each line for the page to flag. A close-up shows
-//! the two hours around a time with every reading as its own point.
+//! the two hours around a time with every reading as its own point, and so
+//! does the rolling hour.
 //!
 //! Times on graphs are as the logs show them, in milliseconds since 1970 as
 //! if the logs' time zone were UTC, so points and ticks fall on the logs'
@@ -54,10 +56,16 @@ const POINT_SIZES: [i64; 11] = [
     7 * DAY,
 ];
 
-/// How much time a graph shows: a calendar day, week, month or year, or
-/// everything.
+/// How much time a graph shows: a rolling stretch up to a time, a calendar
+/// day, week, month or year, or everything.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Range {
+    Hour,
+    Hours24,
+    Hours72,
+    Days7,
+    Days30,
+    Days365,
     Day,
     Week,
     Month,
@@ -66,7 +74,32 @@ pub enum Range {
 }
 
 impl Range {
-    pub const EVERY: [Range; 5] = [
+    /// The rolling ranges, shortest first.
+    pub const ROLLING: [Range; 6] = [
+        Range::Hour,
+        Range::Hours24,
+        Range::Hours72,
+        Range::Days7,
+        Range::Days30,
+        Range::Days365,
+    ];
+
+    /// The calendar ranges, shortest first, then everything.
+    pub const CALENDAR: [Range; 5] = [
+        Range::Day,
+        Range::Week,
+        Range::Month,
+        Range::Year,
+        Range::All,
+    ];
+
+    pub const EVERY: [Range; 11] = [
+        Range::Hour,
+        Range::Hours24,
+        Range::Hours72,
+        Range::Days7,
+        Range::Days30,
+        Range::Days365,
         Range::Day,
         Range::Week,
         Range::Month,
@@ -81,6 +114,12 @@ impl Range {
 
     pub fn name(self) -> &'static str {
         match self {
+            Range::Hour => "1h",
+            Range::Hours24 => "24h",
+            Range::Hours72 => "72h",
+            Range::Days7 => "7d",
+            Range::Days30 => "30d",
+            Range::Days365 => "365d",
             Range::Day => "day",
             Range::Week => "week",
             Range::Month => "month",
@@ -91,6 +130,12 @@ impl Range {
 
     pub fn label(self) -> &'static str {
         match self {
+            Range::Hour => "Hour",
+            Range::Hours24 => "24 hours",
+            Range::Hours72 => "72 hours",
+            Range::Days7 => "7 days",
+            Range::Days30 => "30 days",
+            Range::Days365 => "365 days",
             Range::Day => "Day",
             Range::Week => "Week",
             Range::Month => "Month",
@@ -99,17 +144,41 @@ impl Range {
         }
     }
 
+    /// How long a rolling range is, in milliseconds; `None` for the
+    /// calendar ranges and everything.
+    pub fn span(self) -> Option<i64> {
+        match self {
+            Range::Hour => Some(HOUR),
+            Range::Hours24 => Some(DAY),
+            Range::Hours72 => Some(3 * DAY),
+            Range::Days7 => Some(7 * DAY),
+            Range::Days30 => Some(30 * DAY),
+            Range::Days365 => Some(365 * DAY),
+            Range::Day | Range::Week | Range::Month | Range::Year | Range::All => None,
+        }
+    }
+
     /// Whether every reading in it can be downloaded, as a CSV file held in
     /// memory: about 350,000 rows for a month of the greenhouse.
     pub fn readings_downloadable(self) -> bool {
-        matches!(self, Range::Day | Range::Week | Range::Month)
+        matches!(
+            self,
+            Range::Hour
+                | Range::Hours24
+                | Range::Hours72
+                | Range::Days7
+                | Range::Days30
+                | Range::Day
+                | Range::Week
+                | Range::Month
+        )
     }
 }
 
 /// How far a close-up reaches on each side of its time.
 pub const CLOSE_UP_SIDE: i64 = HOUR;
 
-/// A calendar period of a range, as the logs show times.
+/// A period of a range, as the logs show times.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Period {
     pub range: Range,
@@ -131,10 +200,65 @@ pub fn date_of(at: i64) -> NaiveDate {
 }
 
 impl Period {
+    /// The rolling period of `range` up to `end`, moved later to the end of
+    /// its point, so points start on the logs' hours and midnights. The
+    /// rolling hour, which shows every reading, ends at `end` itself. A
+    /// calendar range counts as 24 hours.
+    pub fn ending(range: Range, end: i64) -> Period {
+        let span = range.span().unwrap_or(DAY);
+        let end = match range {
+            Range::Hour => end,
+            _ => {
+                let size = point_size(span);
+                (end + size - 1).div_euclid(size) * size
+            }
+        };
+        Period {
+            range,
+            start: end - span,
+            end,
+        }
+    }
+
+    /// The rolling period of `range` that ends with the newest reading, so
+    /// a graph never ends in time without readings.
+    pub fn newest(range: Range, last: i64) -> Period {
+        Period::ending(range, last + 1)
+    }
+
+    /// How long each of its points is, in milliseconds: the size its length
+    /// calls for, or 1, every reading on its own, for the rolling hour.
+    pub fn point_size(&self) -> i64 {
+        match self.range {
+            Range::Hour => 1,
+            _ => point_size(self.end - self.start),
+        }
+    }
+
+    /// Where the rolling period before it ends, when readings go back that
+    /// far.
+    pub fn earlier_end(&self, first: i64) -> Option<i64> {
+        (self.range.span().is_some() && self.start > first).then_some(self.start)
+    }
+
+    /// Where the rolling period after it ends, when readings go on that
+    /// far.
+    pub fn later_end(&self, last: i64) -> Option<i64> {
+        let span = self.range.span()?;
+        (self.end <= last).then_some(self.end + span)
+    }
+
     /// The period of `range` that holds `date`. For everything, the
-    /// readings' first and last times, as the logs show them.
+    /// readings' first and last times, as the logs show them. For a rolling
+    /// range, the period up to the end of `date`.
     pub fn containing(range: Range, date: NaiveDate, first: i64, last: i64) -> Period {
         let (start, end) = match range {
+            Range::Hour
+            | Range::Hours24
+            | Range::Hours72
+            | Range::Days7
+            | Range::Days30
+            | Range::Days365 => return Period::ending(range, midnight(date) + DAY),
             Range::Day => (date, date + Days::new(1)),
             Range::Week => {
                 let monday = date - Days::new(u64::from(date.weekday().num_days_from_monday()));
@@ -467,8 +591,9 @@ pub struct Graph {
 
 impl Graph {
     /// A channel's graph over a period, with points of `point_size`, or of
-    /// the size the period calls for. `None` when the channel has no
-    /// readings at all.
+    /// the size the period calls for. With every reading on its own, a line
+    /// breaks where readings are two minutes apart. `None` when the channel
+    /// has no readings at all.
     pub fn build(
         conn: &Connection,
         channel: &str,
@@ -476,14 +601,15 @@ impl Graph {
         offsets: &Offsets,
         point_size: Option<i64>,
     ) -> Result<Option<Graph>> {
-        let size = point_size.unwrap_or_else(|| self::point_size(period.end - period.start));
+        let size = point_size.unwrap_or_else(|| period.point_size());
+        let gap = if size < MINUTE { 2 * MINUTE } else { size };
         Graph::between(
             conn,
             channel,
             (period.start, period.end),
             offsets,
             size,
-            size,
+            gap,
         )
     }
 

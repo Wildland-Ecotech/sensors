@@ -186,6 +186,12 @@ h2 {
     font-size: 1.1rem;
 }
 
+/* Why the live site exists, under what it shows. */
+.intro {
+    max-width: 44rem;
+    color: var(--detail);
+}
+
 .note {
     color: var(--muted);
     font-size: 15px;
@@ -437,8 +443,32 @@ table.lines td.wrap {
     margin: 0.5rem 0 1rem;
 }
 
+/* The rolling ranges, then the calendar ones, each row with its label. */
+.range-rows {
+    display: grid;
+    gap: 0.5rem;
+}
+
+.range-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem 0.75rem;
+    align-items: center;
+}
+
+.range-label {
+    min-width: 5.5rem;
+    color: var(--muted);
+    font-family: var(--label-font);
+    font-size: 13px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+}
+
 .ranges {
     display: inline-flex;
+    flex-wrap: wrap;
+    max-width: 100%;
     border: 2px solid var(--accent-border);
     border-radius: 10px;
     overflow: hidden;
@@ -788,8 +818,18 @@ nav.crumbs {
     font-size: 0.9rem;
 }
 
-/* On a phone, every other time below a chart, so they never overlap. */
+/* On a phone, every other time below a chart, so they never overlap, and
+   narrower range links, so the six rolling ranges fit in a row. */
 @media (max-width: 40rem) {
+    .ranges a {
+        padding: 0.3rem 0.5rem;
+        font-size: 14px;
+    }
+
+    .range-label {
+        min-width: 100%;
+    }
+
     .x-axis span:nth-child(even),
     .x-axis a:nth-child(even) {
         display: none;

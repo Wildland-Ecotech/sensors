@@ -104,7 +104,7 @@ fn frame(site: Site, title: &str, flash: &Flash, body: Markup, reload: Reload) -
                     // using it over a network.
                     footer {
                         p {
-                            "Readings as the sensors post them to IRC. "
+                            "Sensors is open source. "
                             a href=(env!("CARGO_PKG_REPOSITORY")) { "Source code" }
                         }
                         p {

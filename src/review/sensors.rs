@@ -1,19 +1,27 @@
 //! The sensors page: each sensor's newest readings, then a chart of each
-//! measure over a calendar period, every nick in the channel together, with
-//! a table of each sensor's last reading and its lowest, mean and highest
-//! over the period, and CSV downloads of it. Faulty readings are left out of all of them, and flagged unless the
-//! address says `faults=hide`. The address's `at` is a date in the period to
-//! show; without it, the period holding the newest reading.
+//! measure over a period, every nick in the channel together, with a table
+//! of each sensor's last reading and its lowest, mean and highest over the
+//! period, and, in the review, CSV downloads of it. Faulty readings are left
+//! out of all of them, and flagged unless the address says `faults=hide`.
 //!
-//! Charts zoom in a step at a time, from everything to a year, a month, a
-//! week and a day, and breadcrumbs zoom back out. A fault mark opens a
-//! close-up: the two hours around it, every reading on its own, with its
-//! faulty readings listed and, in the review, linked to their lines in the
-//! history.
+//! A period is a rolling one or a calendar one. Rolling periods, the hour,
+//! 24 or 72 hours, or 7, 30 or 365 days, end with the newest reading, so a
+//! chart never ends in time without readings; the address's `end` is a time
+//! to end at instead, and `around` a time to be around. Calendar periods are
+//! a day, week, month or year, or everything; the address's `at` is a date
+//! in the one to show, and without it, the one holding the newest reading.
+//! The page opens on the past 24 hours.
 //!
-//! The live site serves these pages and nothing else, with the newest
-//! period at `/` too. Showing the newest period, its page reloads itself
-//! every `FOLLOW_SECONDS` to show new readings.
+//! Charts zoom in a step at a time: rolling periods to the next shorter one
+//! around the time clicked, down to an hour, and calendar periods from
+//! everything to a year, a month, a week and a day, with breadcrumbs to zoom
+//! back out. A fault mark opens a close-up: the two hours around it, every
+//! reading on its own, with its faulty readings listed and, in the review,
+//! linked to their lines in the history.
+//!
+//! The live site serves these pages and nothing else, without the
+//! downloads, with the newest period at `/` too. Showing the newest period,
+//! its page reloads itself every `FOLLOW_SECONDS` to show new readings.
 
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -29,11 +37,12 @@ use serde::Deserialize;
 
 use super::chart::{self, Options, measure_name, sensor_name, slot, slot_among};
 use super::layout::{self, number, url_encode};
-use super::{App, Flash, PageError, PageResult, Site, filled, internal, site, with_db};
+use super::pages::utc_offset;
+use super::{App, Flash, PageError, PageResult, Site, filled, internal, site, with_db, zone_name};
 use crate::faults::Reason;
 use crate::graphs::{
-    self, CLOSE_UP_SIDE, Graph, MINUTE, Measure, Period, Range, date_of, decimal, measure_rank,
-    time_text,
+    self, CLOSE_UP_SIDE, DAY, Graph, MINUTE, Measure, Period, Range, date_of, decimal,
+    measure_rank, midnight, time_text,
 };
 use crate::readings::{self, HOUR, Offsets};
 
@@ -41,21 +50,34 @@ use crate::readings::{self, HOUR, Offsets};
 /// often as the greenhouse posts.
 const FOLLOW_SECONDS: u32 = 30;
 
-pub(super) fn routes() -> Router<App> {
+/// The pages of both sites.
+fn pages() -> Router<App> {
     Router::new()
         .route("/sensors", get(sensors_page))
-        .route("/sensors.csv", get(download))
         .route("/sensors/close-up", get(close_up_page))
 }
 
-/// The live site's pages: these, and the newest period at `/`.
-pub(super) fn live_routes() -> Router<App> {
-    routes().route("/", get(sensors_page))
+/// The review's pages, and its CSV downloads.
+pub(super) fn routes() -> Router<App> {
+    pages().route("/sensors.csv", get(download))
 }
 
-/// The range one step in from another, or `None` from a day.
+/// The live site's pages: no downloads, and the newest period at `/` too.
+pub(super) fn live_routes() -> Router<App> {
+    pages().route("/", get(sensors_page))
+}
+
+/// The range one step in from another: the next shorter rolling range, down
+/// to an hour, or the next calendar range, down to a day. `None` from the
+/// last step.
 fn zoom_in(range: Range) -> Option<Range> {
     match range {
+        Range::Days365 => Some(Range::Days30),
+        Range::Days30 => Some(Range::Days7),
+        Range::Days7 => Some(Range::Hours72),
+        Range::Hours72 => Some(Range::Hours24),
+        Range::Hours24 => Some(Range::Hour),
+        Range::Hour => None,
         Range::All => Some(Range::Year),
         Range::Year => Some(Range::Month),
         Range::Month => Some(Range::Week),
@@ -64,13 +86,70 @@ fn zoom_in(range: Range) -> Option<Range> {
     }
 }
 
-/// The address of a close-up around a time, as the logs show times.
-fn close_up_href(channel: &str, at: i64) -> String {
-    let at = DateTime::from_timestamp_millis(at)
+/// A time, as the logs show times, for an address: `2026-11-03T13:47:13`.
+fn time_param(at: i64) -> String {
+    DateTime::from_timestamp_millis(at)
         .unwrap_or_default()
         .naive_utc()
-        .format("%Y-%m-%dT%H:%M:%S");
-    format!("/sensors/close-up?channel={}&at={at}", url_encode(channel))
+        .format("%Y-%m-%dT%H:%M:%S")
+        .to_string()
+}
+
+/// The time an address gives, as `time_param` writes it, if it is one.
+fn parse_time(text: &str) -> Option<i64> {
+    let at = NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S").ok()?;
+    Some(at.and_utc().timestamp_millis())
+}
+
+/// The address of a close-up around a time, as the logs show times.
+fn close_up_href(channel: &str, at: i64) -> String {
+    format!(
+        "/sensors/close-up?channel={}&at={}",
+        url_encode(channel),
+        time_param(at)
+    )
+}
+
+/// The page's heading, whichever channel it shows.
+const HEADING: &str = "Greenhouse Sensors";
+
+/// What the page is, and why, for people new to the live site.
+fn introduction(site: Site) -> Markup {
+    html! {
+        @if site == Site::Live {
+            p.lead {
+                "Live temperature and humidity from the Wildland Ecotech greenhouse, updated "
+                "every 30 seconds."
+            }
+            p.intro {
+                "The greenhouse is the prototype for testing our sensors. This is the first "
+                "step towards building a restoration-scale sensor network."
+            }
+        }
+    }
+}
+
+/// The time zone the page's times are in: the live site's, by name, such as
+/// `Mountain Time`, or the logs' offset at a time, such as `UTC-7`.
+fn zone_text(offsets: &Offsets, local: i64) -> String {
+    zone_name().unwrap_or_else(|| {
+        // Near enough to the time itself, which the offset would give.
+        utc_offset(offsets.minutes_at(local))
+    })
+}
+
+/// A count of faulty readings, such as `1 faulty reading`.
+fn faulty_readings(count: usize) -> String {
+    format!(
+        "{} faulty reading{}",
+        number(count as i64),
+        if count == 1 { "" } else { "s" }
+    )
+}
+
+/// A rolling range in words, such as `hour` or `24 hours`.
+fn rolling_words(range: Range) -> String {
+    range.label().to_lowercase()
 }
 
 /// A period's short name for the breadcrumbs, such as `2025`, `June 2025`,
@@ -83,6 +162,8 @@ fn crumb_name(period: &Period) -> String {
         Range::Month => first.format("%B %Y").to_string(),
         Range::Week => format!("Week of {}", first.format("%B %-d")),
         Range::Day => first.format("%A, %B %-d").to_string(),
+        // Rolling periods have no breadcrumbs.
+        _ => period_name(period),
     }
 }
 
@@ -120,15 +201,20 @@ fn crumbs(view: View<'_>, date: NaiveDate, shown: &Shown, current: &str) -> Mark
 }
 
 /// The range shown when the address names none.
-const DEFAULT_RANGE: Range = Range::Week;
+const DEFAULT_RANGE: Range = Range::Hours24;
 
 #[derive(Default, Deserialize)]
 struct GraphQuery {
     channel: Option<String>,
     /// A range's name, such as `week`.
     range: Option<String>,
-    /// A date in the period to show, as `YYYY-MM-DD`.
+    /// A date in the calendar period to show, as `YYYY-MM-DD`.
     at: Option<String>,
+    /// When the rolling period to show ends, as the logs show times, such
+    /// as `2026-11-03T13:47:13`.
+    end: Option<String>,
+    /// A time for the rolling period to be around, written the same way.
+    around: Option<String>,
     /// For a download: `shown`, `hours` or `readings`.
     points: Option<String>,
     /// `hide` to hide faulty readings.
@@ -151,6 +237,16 @@ impl GraphQuery {
     fn at(&self) -> Option<NaiveDate> {
         filled(&self.at).and_then(|at| NaiveDate::parse_from_str(at, "%Y-%m-%d").ok())
     }
+
+    /// The end asked for, if it is a time.
+    fn end(&self) -> Option<i64> {
+        filled(&self.end).and_then(parse_time)
+    }
+
+    /// The time to be around, if it is one.
+    fn around(&self) -> Option<i64> {
+        filled(&self.around).and_then(parse_time)
+    }
 }
 
 /// What a page or download shows: the channel's period, and how far its
@@ -163,10 +259,15 @@ struct Shown {
     /// The first and newest reading, as the logs show times.
     first: i64,
     last: i64,
+    /// The time zone its times are in, such as `Mountain Time` or `UTC-7`.
+    zone: String,
 }
 
-/// The period the address asks for, kept within the readings: the one
-/// holding its date, or the newest. `None` when there are no readings.
+/// The period the address asks for, kept within the readings. A rolling
+/// one ends where the address says, is around the time it gives, or ends
+/// with the day it names, and otherwise ends with the newest reading. A
+/// calendar one holds the address's date, or the day its `end` falls on,
+/// and otherwise the newest reading. `None` when there are no readings.
 fn shown(
     conn: &rusqlite::Connection,
     query: &GraphQuery,
@@ -180,16 +281,39 @@ fn shown(
     else {
         return Ok(None);
     };
-    let date = query
-        .at()
-        .unwrap_or(date_of(last))
-        .clamp(date_of(first), date_of(last));
+    let range = query.range();
+    let Some(span) = range.span() else {
+        let date = query
+            .at()
+            .or(query.end().map(|end| date_of(end - 1)))
+            .unwrap_or(date_of(last))
+            .clamp(date_of(first), date_of(last));
+        return Ok(Some(Shown {
+            channel,
+            period: Period::containing(range, date, first, last),
+            date,
+            first,
+            last,
+            zone: zone_text(offsets, last),
+        }));
+    };
+    let newest = Period::newest(range, last);
+    let asked = query
+        .end()
+        .or(query.around().map(|at| at + span / 2))
+        .or(query.at().map(|date| midnight(date) + DAY));
+    let period = match asked {
+        // Never before the first reading, nor past the newest.
+        Some(end) => Period::ending(range, end.clamp(first + 1, newest.end)),
+        None => newest,
+    };
     Ok(Some(Shown {
         channel,
-        period: Period::containing(query.range(), date, first, last),
-        date,
+        period,
+        date: date_of(period.end - 1).clamp(date_of(first), date_of(last)),
         first,
         last,
+        zone: zone_text(offsets, last),
     }))
 }
 
@@ -205,15 +329,17 @@ fn pick_channel(channels: &[String], asked: Option<&str>) -> Option<String> {
         .cloned()
 }
 
-/// What the page shows: a channel over the period of a range holding a
-/// date, or the newest, flagging faulty readings or not. Links keep what
-/// they do not change.
+/// What the page shows: a channel over the calendar period of a range
+/// holding a date, or the rolling one ending at a time, or the newest,
+/// flagging faulty readings or not. Links keep what they do not change.
 #[derive(Clone, Copy)]
 struct View<'a> {
     channel: &'a str,
     range: Range,
-    /// `None` for the newest period.
+    /// A date in the calendar period; `None` for the newest.
     at: Option<NaiveDate>,
+    /// When the rolling period ends; `None` for the newest.
+    end: Option<i64>,
     faults: bool,
 }
 
@@ -225,8 +351,10 @@ impl View<'_> {
             url_encode(self.channel),
             self.range.name()
         );
-        if let Some(at) = self.at {
-            query.push_str(&format!("&at={at}"));
+        match (self.range.span(), self.at, self.end) {
+            (None, Some(at), _) => query.push_str(&format!("&at={at}")),
+            (Some(_), _, Some(end)) => query.push_str(&format!("&end={}", time_param(end))),
+            _ => {}
         }
         if !self.faults {
             query.push_str("&faults=hide");
@@ -244,8 +372,40 @@ impl View<'_> {
         format!("/sensors.csv?{}&points={points}", self.query())
     }
 
+    /// Another range at the same time: a rolling one ends where this one
+    /// does, or with this one's day, and a calendar one holds this one's
+    /// date, or the day this one ends on.
     fn with_range(self, range: Range) -> Self {
-        View { range, ..self }
+        let (at, end) = match range.span() {
+            Some(_) => (None, self.end.or(self.at.map(|at| midnight(at) + DAY))),
+            None => (self.at.or(self.end.map(|end| date_of(end - 1))), None),
+        };
+        View {
+            range,
+            at,
+            end,
+            ..self
+        }
+    }
+
+    /// The rolling period ending at a time, or the newest.
+    fn ending(self, end: Option<i64>) -> Self {
+        View {
+            at: None,
+            end,
+            ..self
+        }
+    }
+
+    /// The address of the rolling period of a range around a time.
+    fn around_href(self, range: Range, at: i64) -> String {
+        let view = View {
+            range,
+            at: None,
+            end: None,
+            ..self
+        };
+        format!("{}&around={}", view.href(), time_param(at))
     }
 
     fn with_faults(self, faults: bool) -> Self {
@@ -253,15 +413,42 @@ impl View<'_> {
     }
 
     fn at(self, at: Option<NaiveDate>) -> Self {
-        View { at, ..self }
+        View {
+            at,
+            end: None,
+            ..self
+        }
+    }
+}
+
+/// What the period shown is: a rolling period ending with the newest
+/// reading is `Past hour` or `Past 24 hours`, and any other as
+/// `period_name` has it.
+fn shown_name(shown: &Shown) -> String {
+    let period = &shown.period;
+    if period.range.span().is_some() && period.end > shown.last {
+        format!("Past {}", rolling_words(period.range))
+    } else {
+        period_name(period)
     }
 }
 
 /// What a period is, such as `Thursday, November 5, 2026`, `Week of
-/// November 2, 2026`, `November 2026` or `2026`.
+/// November 2, 2026`, `November 2026` or `2026`, or for a rolling one, `24
+/// hours ending 2026-11-05 13:42`.
 fn period_name(period: &Period) -> String {
     let first = period.first_day();
     match period.range {
+        Range::Hour
+        | Range::Hours24
+        | Range::Hours72
+        | Range::Days7
+        | Range::Days30
+        | Range::Days365 => format!(
+            "{} ending {}",
+            period.range.label(),
+            time_text(period.end, false)
+        ),
         Range::Day => first.format("%A, %B %-d, %Y").to_string(),
         Range::Week => format!("Week of {}", first.format("%B %-d, %Y")),
         Range::Month => first.format("%B %Y").to_string(),
@@ -284,7 +471,7 @@ async fn sensors_page(
         let offsets = Offsets::load(conn).map_err(internal)?;
         let Some(shown) = shown(conn, &query, &offsets)? else {
             return Ok(layout::page(
-                "Sensors",
+                HEADING,
                 &flash,
                 page(site(), &channels, None, None, &Newest::default()),
             ));
@@ -292,7 +479,7 @@ async fn sensors_page(
         let newest = newest(conn, &shown.channel, &offsets, now())?;
         let graph =
             Graph::build(conn, &shown.channel, &shown.period, &offsets, None).map_err(internal)?;
-        let title = format!("{} in {}", period_name(&shown.period), shown.channel);
+        let title = format!("{HEADING}: {}", shown_name(&shown));
         let body = page(
             site(),
             &channels,
@@ -447,38 +634,42 @@ fn page(
 ) -> Markup {
     let Some((shown, at, faults)) = shown else {
         return html! {
-            h1 { "Sensors" }
+            h1 { (HEADING) }
+            (introduction(site))
             @match site {
                 Site::Review => p {
-                    "No sensor readings yet. Run " code { "sensors analyze" }
+                    "No readings yet. Run " code { "sensors analyze" }
                     " or Analyze now to import some."
                 },
-                Site::Live => p {
-                    "No sensor readings yet. They show here within seconds of a sensor posting "
-                    "one."
-                },
+                Site::Live => p { "No readings yet. New readings appear here within seconds." },
             }
         };
     };
     let channel = shown.channel.as_str();
     let period = &shown.period;
+    let holds_newest = period.end > shown.last;
+    let rolling = period.range.span();
     let view = View {
         channel,
         range: period.range,
-        at,
+        at: if rolling.is_some() { None } else { at },
+        end: (rolling.is_some() && !holds_newest).then_some(period.end),
         faults,
     };
-    let holds_newest = period.end > shown.last;
     let zoom_to = zoom_in(period.range);
-    let zoom = |date: NaiveDate| {
-        view.with_range(zoom_to.unwrap_or(Range::Day))
-            .at(Some(date))
-            .href()
+    // The next rolling period around a time, or the next calendar period
+    // holding it.
+    let zoom = |at: i64| match (zoom_to, rolling) {
+        (Some(range), Some(_)) => view.around_href(range, at),
+        _ => view
+            .with_range(zoom_to.unwrap_or(Range::Day))
+            .at(Some(date_of(at)))
+            .href(),
     };
     let close_up = |at: i64| close_up_href(channel, at);
     let options = Options {
         faults: view.faults,
-        zoom: zoom_to.map(|_| &zoom as &dyn Fn(NaiveDate) -> String),
+        zoom: zoom_to.map(|_| &zoom as &dyn Fn(i64) -> String),
         close_up: Some(&close_up),
     };
     let faulty: usize = graph
@@ -488,13 +679,32 @@ fn page(
         .map(|line| line.faults.len())
         .sum();
     html! {
-        h1 { "Sensors in " (channel) }
+        h1 { (HEADING) }
+        (introduction(site))
         (newest_readings(newest))
         div.filters {
-            div.ranges role="group" aria-label="Range" {
-                @for each in Range::EVERY {
-                    a href=(view.with_range(each).href())
-                        aria-current=[(each == view.range).then_some("page")] { (each.label()) }
+            div.range-rows {
+                div.range-row {
+                    span.range-label id="ranges-past" { "Past" }
+                    div.ranges role="group" aria-labelledby="ranges-past" {
+                        @for each in Range::ROLLING {
+                            a href=(view.with_range(each).href())
+                                aria-current=[(each == view.range).then_some("page")] {
+                                (each.label())
+                            }
+                        }
+                    }
+                }
+                div.range-row {
+                    span.range-label id="ranges-calendar" { "Calendar" }
+                    div.ranges role="group" aria-labelledby="ranges-calendar" {
+                        @for each in Range::CALENDAR {
+                            a href=(view.with_range(each).href())
+                                aria-current=[(each == view.range).then_some("page")] {
+                                (each.label())
+                            }
+                        }
+                    }
                 }
             }
             @if channels.len() > 1 {
@@ -502,6 +712,9 @@ fn page(
                     input type="hidden" name="range" value=(view.range.name());
                     @if let Some(at) = view.at {
                         input type="hidden" name="at" value=(at.to_string());
+                    }
+                    @if let Some(end) = view.end {
+                        input type="hidden" name="end" value=(time_param(end));
                     }
                     @if !view.faults {
                         input type="hidden" name="faults" value="hide";
@@ -517,7 +730,27 @@ fn page(
                     button type="submit" { "Show" }
                 }
             }
-            @if period.range != Range::All {
+            @if rolling.is_some() {
+                // One period's length at a time. The step that reaches the
+                // newest reading opens the newest period, which follows new
+                // readings.
+                div.period role="group" aria-label="Period" {
+                    @match period.earlier_end(shown.first) {
+                        Some(end) => a href=(view.ending(Some(end)).href()) rel="prev" { "← Earlier" },
+                        None => span.muted { "← Earlier" },
+                    }
+                    @match period.later_end(shown.last) {
+                        Some(end) => {
+                            @let end = (end <= shown.last).then_some(end);
+                            a href=(view.ending(end).href()) rel="next" { "Later →" }
+                        },
+                        None => span.muted { "Later →" },
+                    }
+                    @if !holds_newest {
+                        a href=(view.ending(None).href()) { "Newest" }
+                    }
+                }
+            } @else if period.range != Range::All {
                 div.period role="group" aria-label="Period" {
                     @match period.earlier(shown.first) {
                         Some(date) => a href=(view.at(Some(date)).href()) rel="prev" { "← Earlier" },
@@ -535,12 +768,11 @@ fn page(
             @if faulty > 0 || !view.faults {
                 p.fault-toggle {
                     @if view.faults {
-                        span.fault-key {} " " (number(faulty as i64)) " faulty reading"
-                        @if faulty != 1 { "s" } " flagged. "
+                        span.fault-key {} " " (faulty_readings(faulty)) " left out, marked in red. "
                         a href=(view.with_faults(false).href()) { "Hide them" }
                     } @else {
                         "Faulty readings are hidden. "
-                        a href=(view.with_faults(true).href()) { "Flag them" }
+                        a href=(view.with_faults(true).href()) { "Show them" }
                     }
                 }
             }
@@ -548,19 +780,21 @@ fn page(
         @match graph {
             None => p { "No readings in this period." },
             Some(graph) => {
-                (crumbs(view, shown.date, shown, ""))
-                h2.period-name { (period_name(period)) }
+                @if rolling.is_none() {
+                    (crumbs(view, shown.date, shown, ""))
+                }
+                h2.period-name { (shown_name(shown)) }
                 p.lead {
                     (time_text(graph.start, false)) " to " (time_text(graph.end, false))
-                    ", as the logs show times."
+                    ", " (shown.zone)
                 }
                 p.note {
-                    "Each line is the mean of every " (chart::duration_words(graph.point_size))
-                    " of readings, and its band spans the lowest to the highest. Every nick "
-                    "that posted to " (channel) " counts as the same device. Faulty readings "
-                    "are left out of the lines and the tables"
-                    @if view.faults { ", and flagged as red marks along the edge" }
-                    "."
+                    @if graph.point_size < MINUTE {
+                        "Lines show every reading."
+                    } @else {
+                        "Lines show the average reading. Shaded bands show the lowest and "
+                        "highest."
+                    }
                 }
                 @for measure in &graph.measures {
                     @let (name, unit) = measure_name(&measure.measure);
@@ -573,29 +807,31 @@ fn page(
                         (summary(graph, measure, view.faults))
                     }
                 }
-                h2 { "Download" }
-                p {
-                    "CSV files of this period: "
-                    a href=(view.csv_href("shown")) download { "the points shown" }
-                    ", "
-                    a href=(view.csv_href("hours")) download { "hourly points" }
-                    @if view.range.readings_downloadable() {
-                        ", or "
-                        a href=(view.csv_href("readings")) download { "every reading" }
-                        "."
-                    } @else {
-                        ". Every reading can be downloaded for a month or less."
+                // The live site, open to anyone, offers no downloads.
+                @if site == Site::Review {
+                    h2 { "Download" }
+                    p {
+                        "CSV files of this period: "
+                        a href=(view.csv_href("shown")) download { "the points shown" }
+                        ", "
+                        a href=(view.csv_href("hours")) download { "hourly points" }
+                        @if view.range.readings_downloadable() {
+                            ", or "
+                            a href=(view.csv_href("readings")) download { "every reading" }
+                            "."
+                        } @else {
+                            ". Every reading can be downloaded for a month or less."
+                        }
                     }
-                }
-                p.note {
-                    "Points have their start time, sensor, measure, how many readings they "
-                    "average, and the mean, lowest and highest, leaving faulty readings out. "
-                    "Readings have their time as the logs show it and in UTC"
-                    @if view.faults {
-                        ", with faulty readings marked " code { "range" } " or " code { "spike" }
-                        " in the last column"
+                    p.note {
+                        "Point files leave faulty readings out. "
+                        @if view.faults {
+                            "Reading files mark them " code { "range" } " or " code { "spike" }
+                            " in the last column."
+                        } @else {
+                            "So do reading files, while faulty readings are hidden."
+                        }
                     }
-                    ". Every nick counts as the same device."
                 }
             }
         }
@@ -612,10 +848,10 @@ fn summary(graph: &Graph, measure: &Measure, faults: bool) -> Markup {
                 thead {
                     tr {
                         th { "Sensor" }
-                        th.num title="The last reading in this period" { "Last" }
-                        th { "At" }
+                        th.num title="The last reading in this period" { "Latest" }
+                        th { "Time" }
                         th.num title="Over the period shown" { "Low" }
-                        th.num title="Over the period shown" { "Mean" }
+                        th.num title="Over the period shown" { "Average" }
                         th.num title="Over the period shown" { "High" }
                         th.num title="Over the period shown" { "Readings" }
                         @if faults {
@@ -676,8 +912,7 @@ struct CloseUpQuery {
 impl CloseUpQuery {
     /// The time asked for, as the logs show times, if it is one.
     fn at(&self) -> Option<i64> {
-        let at = NaiveDateTime::parse_from_str(filled(&self.at)?, "%Y-%m-%dT%H:%M:%S").ok()?;
-        Some(at.and_utc().timestamp_millis())
+        parse_time(filled(&self.at)?)
     }
 }
 
@@ -702,7 +937,7 @@ async fn close_up_page(
         let graph = Graph::close_up(conn, &shown.channel, at, &offsets)
             .map_err(internal)?
             .ok_or_else(|| PageError::not_found("There are no sensor readings yet."))?;
-        let title = format!("Close-up of {} in {}", time_text(at, true), shown.channel);
+        let title = format!("{HEADING}: close-up of {}", time_text(at, true));
         Ok(layout::page(
             &title,
             &flash,
@@ -720,6 +955,7 @@ fn close_up(site: Site, shown: &Shown, at: i64, graph: &Graph) -> Markup {
         channel,
         range: Range::Day,
         at: Some(shown.date),
+        end: None,
         faults: true,
     };
     let mut faults: Vec<(&str, &str, &graphs::Fault)> = graph
@@ -741,7 +977,7 @@ fn close_up(site: Site, shown: &Shown, at: i64, graph: &Graph) -> Markup {
             .to_string()
     };
     html! {
-        h1 { "Sensors in " (channel) }
+        h1 { (HEADING) }
         (crumbs(view, shown.date, shown, "Close-up"))
         h2.period-name {
             "Close-up of " (clock(at)) " on "
@@ -752,14 +988,10 @@ fn close_up(site: Site, shown: &Shown, at: i64, graph: &Graph) -> Markup {
             a href=(close_up_href(channel, at + CLOSE_UP_SIDE)) rel="next" { "An hour later →" }
         }
         p.lead {
-            "Every reading from " (clock(graph.start)) " to " (clock(graph.end))
-            ", as the logs show times, none averaged."
+            "Every reading from " (clock(graph.start)) " to " (clock(graph.end)) ", "
+            (shown.zone)
         }
-        p.note {
-            "Faulty readings are left out of the lines and shown in red: spikes as dots at "
-            "their values, readings out of range as marks along the edge. Each line breaks "
-            "where readings are more than two minutes apart."
-        }
+        p.note { "Faulty readings are left out of the lines and shown in red." }
         @for measure in &graph.measures {
             @let (name, unit) = measure_name(&measure.measure);
             section.measure {
@@ -797,7 +1029,7 @@ fn close_up(site: Site, shown: &Shown, at: i64, graph: &Graph) -> Markup {
                                 td.num { (decimal(fault.value)) }
                                 td { (Reason::describe(&fault.reason)) }
                                 @if site == Site::Review {
-                                    td { a href=(history_href(channel, fault)) { "In the history" } }
+                                    td { a href=(history_href(channel, fault)) { "In the History" } }
                                 }
                             }
                         }
@@ -805,10 +1037,7 @@ fn close_up(site: Site, shown: &Shown, at: i64, graph: &Graph) -> Markup {
                 }
             }
             @if site == Site::Review {
-                p.note {
-                    "Each line links to the history of its day, showing the log line it came "
-                    "from, to read with the lines around it."
-                }
+                p.note { "Each link opens the log line in the History." }
             }
         }
     }
@@ -935,6 +1164,7 @@ mod tests {
             channel: "#greenhouse",
             range: Range::Day,
             at: None,
+            end: None,
             faults: true,
         };
         assert_eq!(
@@ -1042,6 +1272,7 @@ mod tests {
             date: date(2026, 11, 4),
             first: first_reading,
             last: last_reading,
+            zone: "UTC-7".into(),
         };
         // Read three minutes after the inside sensor's newest reading.
         let newest = Newest {
@@ -1281,6 +1512,7 @@ mod tests {
             date: date(2026, 11, 4),
             first: 0,
             last: at + HOUR,
+            zone: "UTC-7".into(),
         };
         let html = close_up(Site::Review, &shown, at, &close_up_graph).into_string();
         assert!(html.contains(

@@ -132,7 +132,7 @@ fn local(at: Option<i64>, offsets: &Offsets) -> String {
 }
 
 /// A UTC offset in minutes, such as `UTC-7`, `UTC+5:30` or `UTC`.
-fn utc_offset(minutes: i64) -> String {
+pub(super) fn utc_offset(minutes: i64) -> String {
     let sign = if minutes < 0 { '-' } else { '+' };
     let (hours, minutes) = (minutes.abs() / 60, minutes.abs() % 60);
     match (hours, minutes) {

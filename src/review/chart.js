@@ -4,7 +4,8 @@
 // sensor's value there, and any faulty readings left out of it, following
 // the pointer, or the arrow keys once a chart has focus. A chart that zooms
 // opens the period one step in where it is clicked, or at the point shown
-// when Enter is pressed; its fault marks and times are links of their own.
+// when Enter is pressed: the calendar period holding that time, or the
+// rolling one around it. Its fault marks and times are links of their own.
 // Hovering or focusing a fault mark draws its faulty readings into the
 // chart as a dashed red line through their values, from the line's point
 // before them to the one after, stretching the chart's scale while it shows
@@ -19,8 +20,10 @@
     // Pixels between the crosshair and the tooltip.
     var GAP = 10;
 
-    // The date in a chart's data-zoom to replace with the one to zoom to.
+    // The date in a chart's data-zoom to replace with the one to zoom to,
+    // or, for a rolling period, the date and time to zoom in around.
     var ZOOM_DATE = "0001-01-01";
+    var ZOOM_TIME = "0001-01-01T00:00:00";
 
     var SVG = "http://www.w3.org/2000/svg";
 
@@ -60,6 +63,11 @@
     // The date of a time, as the logs show times, like YYYY-MM-DD.
     function dateOf(at) {
         return new Date(at).toISOString().slice(0, 10);
+    }
+
+    // A time, as the logs show times, like YYYY-MM-DDTHH:MM:SS.
+    function timeOf(at) {
+        return new Date(at).toISOString().slice(0, 19);
     }
 
     function format(value, unit) {
@@ -155,10 +163,18 @@
         var start = Number(figure.dataset.start);
         var end = Number(figure.dataset.end);
 
-        // Opens the period one step in that holds a place across the plot.
+        // Opens the period one step in that holds a place across the plot,
+        // or is around it. The time is looked for first, since it starts
+        // with the date.
         function zoomTo(fraction) {
-            if (zoom) {
-                window.location.href = zoom.replace(ZOOM_DATE, dateOf(start + fraction * (end - start)));
+            if (!zoom) {
+                return;
+            }
+            var at = start + fraction * (end - start);
+            if (zoom.indexOf(ZOOM_TIME) !== -1) {
+                window.location.href = zoom.replace(ZOOM_TIME, timeOf(at));
+            } else {
+                window.location.href = zoom.replace(ZOOM_DATE, dateOf(at));
             }
         }
 
