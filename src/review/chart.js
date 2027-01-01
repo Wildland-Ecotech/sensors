@@ -1,7 +1,9 @@
 // Hover tooltips for the charts on the sensors page. The charts, their
 // legends and the tables under them work without this script. It adds a
 // crosshair that snaps to the nearest point and a tooltip with every
-// sensor's value there, and any faulty readings left out of it, following
+// sensor's value there, each earlier period's value when the chart compares
+// them, with how much higher or lower the sensor is now, and any faulty
+// readings left out of it, following
 // the pointer, or the arrow keys once a chart has focus. A chart that zooms
 // opens the period one step in where it is clicked, or at the point shown
 // when Enter is pressed: the calendar period holding that time, or the
@@ -73,6 +75,14 @@
     // A time, as the logs show times, like YYYY-MM-DDTHH:MM:SS.
     function timeOf(at) {
         return new Date(at).toISOString().slice(0, 19);
+    }
+
+    // How a sensor's value now differs from an earlier period's.
+    function changeWords(change) {
+        if (change === 0) {
+            return "same now";
+        }
+        return "now " + format(Math.abs(change)) + (change > 0 ? " higher" : " lower");
     }
 
     function format(value, unit) {
@@ -198,11 +208,20 @@
                 var found = readingNear(series, data.x, index, data.near || 0);
                 if (found >= 0) {
                     var row = element("div", "tooltip-row");
+                    // An earlier period's key is dashed, as its line is.
+                    var key = "line-key s" + series.slot;
+                    if (series.ago) {
+                        key += " compared ago-" + series.ago;
+                    }
                     row.append(
-                        element("span", "line-key s" + series.slot),
+                        element("span", key),
                         element("strong", "", format(series.mean[found], data.unit)),
                         element("span", "muted", series.name)
                     );
+                    var change = series.change ? series.change[found] : null;
+                    if (change !== null && change !== undefined) {
+                        row.append(element("span", "tooltip-change", changeWords(change)));
+                    }
                     var low = series.low[found];
                     var high = series.high[found];
                     if (low !== null && high !== null && low !== high) {

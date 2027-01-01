@@ -566,6 +566,46 @@ figure.chart {
     background: var(--series);
 }
 
+/* An earlier period, compared with the one shown: dashed, in its sensor's
+   color, and fainter the earlier it is. Its key, in the legend and the
+   tooltip, is dashed the same way; in the legend, where it stands for every
+   sensor, it has the text's color. */
+.plot .line.compared {
+    stroke-width: 1.5;
+    stroke-dasharray: 6 5;
+    stroke-linecap: butt;
+}
+
+.line-key.compared {
+    background: repeating-linear-gradient(
+        to right,
+        var(--series, var(--text)) 0 4px,
+        transparent 4px 7px
+    );
+}
+
+.ago-1 { opacity: 0.8; }
+.ago-2 { opacity: 0.68; }
+.ago-3 { opacity: 0.58; }
+.ago-4 { opacity: 0.5; }
+.ago-5 { opacity: 0.43; }
+.ago-6 { opacity: 0.37; }
+.ago-7 { opacity: 0.32; }
+
+/* In the tooltip, how a sensor now differs from an earlier period. */
+.tooltip-change {
+    color: var(--detail);
+}
+
+/* In the table, an earlier period's row under its sensor's. */
+tr.compared td {
+    color: var(--detail);
+}
+
+tr.compared td:first-child {
+    padding-left: 1.75rem;
+}
+
 /* The plot with the values beside it and the times below, which are HTML so
    they stay legible however wide the chart is. */
 .chart-body {

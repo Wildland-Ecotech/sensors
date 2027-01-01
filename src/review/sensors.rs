@@ -12,6 +12,12 @@
 //! in the one to show, and without it, the one holding the newest reading.
 //! The page opens on the past 24 hours.
 //!
+//! A period can be compared with up to `MAX_COMPARED` of the periods before
+//! it, as the address's `compare` counts them: each is drawn over the
+//! charts as a dashed line, moved along to start where the period does, and
+//! listed in the tables with how the period differs from it. Everything has
+//! no period before it.
+//!
 //! Charts zoom in a step at a time: rolling periods to the next shorter one
 //! around the time clicked, down to an hour, and calendar periods from
 //! everything to a year, a month, a week and a day, with breadcrumbs to zoom
@@ -40,7 +46,7 @@ use chrono::{DateTime, NaiveDate, NaiveDateTime};
 use maud::{Markup, html};
 use serde::Deserialize;
 
-use super::chart::{self, Options, measure_name, sensor_name, slot, slot_among};
+use super::chart::{self, Compared, Options, measure_name, sensor_name, slot, slot_among};
 use super::layout::{self, number, url_encode};
 use super::pages::utc_offset;
 use super::{App, Flash, PageError, PageResult, Site, filled, internal, site, with_db, zone_name};
@@ -205,6 +211,10 @@ fn crumbs(view: View<'_>, date: NaiveDate, shown: &Shown, current: &str) -> Mark
     }
 }
 
+/// The most earlier periods a period is compared with: a week of days, and
+/// as many lines as a chart stays readable with.
+const MAX_COMPARED: usize = 7;
+
 /// The range shown when the address names none.
 const DEFAULT_RANGE: Range = Range::Hours24;
 
@@ -220,6 +230,8 @@ struct GraphQuery {
     end: Option<String>,
     /// A time for the rolling period to be around, written the same way.
     around: Option<String>,
+    /// How many earlier periods to compare with.
+    compare: Option<String>,
     /// For a download: `shown`, `hours` or `readings`.
     points: Option<String>,
     /// `hide` to hide faulty readings.
@@ -241,6 +253,14 @@ impl GraphQuery {
     /// The date asked for, if it is one.
     fn at(&self) -> Option<NaiveDate> {
         filled(&self.at).and_then(|at| NaiveDate::parse_from_str(at, "%Y-%m-%d").ok())
+    }
+
+    /// How many earlier periods to compare with, `MAX_COMPARED` at most.
+    fn compare(&self) -> usize {
+        filled(&self.compare)
+            .and_then(|count| count.parse::<usize>().ok())
+            .unwrap_or(0)
+            .min(MAX_COMPARED)
     }
 
     /// The end asked for, if it is a time.
@@ -266,6 +286,93 @@ struct Shown {
     last: i64,
     /// The time zone its times are in, such as `Mountain Time` or `UTC-7`.
     zone: String,
+    compare: Compare,
+}
+
+/// The earlier periods a period is compared with.
+#[derive(Default)]
+struct Compare {
+    /// How many there are to compare with, `MAX_COMPARED` at most.
+    offered: usize,
+    /// Those compared with, the latest first.
+    graphs: Vec<Compared>,
+}
+
+/// The periods before one that have readings, the latest first,
+/// `MAX_COMPARED` at most: rolling periods each end where the next starts,
+/// and calendar periods are the days, weeks, months or years before.
+fn earlier_periods(period: &Period, first: i64, last: i64) -> Vec<Period> {
+    let mut periods = Vec::new();
+    let mut current = *period;
+    while periods.len() < MAX_COMPARED {
+        let earlier = match current.range.span() {
+            Some(span) => current.earlier_end(first).map(|end| Period {
+                range: current.range,
+                start: end - span,
+                end,
+            }),
+            None => current
+                .earlier(first)
+                .map(|date| Period::containing(current.range, date, first, last)),
+        };
+        let Some(earlier) = earlier else { break };
+        periods.push(earlier);
+        current = earlier;
+    }
+    periods
+}
+
+/// How much earlier a rolling period is, such as `1 day earlier` or `2
+/// hours earlier`.
+fn earlier_words(ms: i64) -> String {
+    let (count, unit) = if ms % DAY == 0 {
+        (ms / DAY, "day")
+    } else {
+        (ms / HOUR, "hour")
+    };
+    format!(
+        "{count} {unit}{} earlier",
+        if count == 1 { "" } else { "s" }
+    )
+}
+
+/// The `count` periods before the one shown, as graphs with points as long
+/// as its own, each with what it is and how far to move it along. A period
+/// longer than the one shown, such as the month before a shorter month, is
+/// cut to its length.
+fn compared(
+    conn: &rusqlite::Connection,
+    shown: &Shown,
+    graph: &Graph,
+    offsets: &Offsets,
+    count: usize,
+) -> Result<Vec<Compared>, PageError> {
+    let period = &shown.period;
+    let length = period.end - period.start;
+    let mut graphs = Vec::new();
+    for earlier in earlier_periods(period, shown.first, shown.last)
+        .into_iter()
+        .take(count)
+    {
+        let label = match period.range.span() {
+            Some(_) => earlier_words(period.start - earlier.start),
+            None => period_name(&earlier),
+        };
+        let cut = Period {
+            end: earlier.end.min(earlier.start + length),
+            ..earlier
+        };
+        let built = Graph::build(conn, &shown.channel, &cut, offsets, Some(graph.point_size))
+            .map_err(internal)?;
+        if let Some(built) = built {
+            graphs.push(Compared {
+                label,
+                shift: period.start - earlier.start,
+                graph: built,
+            });
+        }
+    }
+    Ok(graphs)
 }
 
 /// The period the address asks for, kept within the readings. A rolling
@@ -300,6 +407,7 @@ fn shown(
             first,
             last,
             zone: zone_text(offsets, last),
+            compare: Compare::default(),
         }));
     };
     let newest = Period::newest(range, last);
@@ -319,6 +427,7 @@ fn shown(
         first,
         last,
         zone: zone_text(offsets, last),
+        compare: Compare::default(),
     }))
 }
 
@@ -346,6 +455,8 @@ struct View<'a> {
     /// When the rolling period ends; `None` for the newest.
     end: Option<i64>,
     faults: bool,
+    /// How many earlier periods it is compared with.
+    compare: usize,
 }
 
 impl View<'_> {
@@ -363,6 +474,9 @@ impl View<'_> {
         }
         if !self.faults {
             query.push_str("&faults=hide");
+        }
+        if self.compare > 0 && self.range != Range::All {
+            query.push_str(&format!("&compare={}", self.compare));
         }
         query
     }
@@ -415,6 +529,10 @@ impl View<'_> {
 
     fn with_faults(self, faults: bool) -> Self {
         View { faults, ..self }
+    }
+
+    fn with_compare(self, compare: usize) -> Self {
+        View { compare, ..self }
     }
 
     fn at(self, at: Option<NaiveDate>) -> Self {
@@ -474,7 +592,7 @@ async fn sensors_page(
     with_db(&app, move |conn| {
         let channels = graphs::channels(conn).map_err(internal)?;
         let offsets = Offsets::load(conn).map_err(internal)?;
-        let Some(shown) = shown(conn, &query, &offsets)? else {
+        let Some(mut shown) = shown(conn, &query, &offsets)? else {
             return Ok(layout::page(
                 HEADING,
                 &flash,
@@ -484,6 +602,10 @@ async fn sensors_page(
         let newest = newest(conn, &shown.channel, &offsets, now())?;
         let graph =
             Graph::build(conn, &shown.channel, &shown.period, &offsets, None).map_err(internal)?;
+        shown.compare.offered = earlier_periods(&shown.period, shown.first, shown.last).len();
+        if let Some(graph) = &graph {
+            shown.compare.graphs = compared(conn, &shown, graph, &offsets, query.compare())?;
+        }
         let title = format!("{HEADING}: {}", shown_name(&shown));
         let body = page(
             site(),
@@ -708,6 +830,7 @@ fn page(
         at: if rolling.is_some() { None } else { at },
         end: (rolling.is_some() && !holds_newest).then_some(period.end),
         faults,
+        compare: shown.compare.graphs.len(),
     };
     let zoom_to = zoom_in(period.range);
     // The next rolling period around a time, or the next calendar period
@@ -724,6 +847,7 @@ fn page(
         faults: view.faults,
         zoom: zoom_to.map(|_| &zoom as &dyn Fn(i64) -> String),
         close_up: Some(&close_up),
+        compared: &shown.compare.graphs,
     };
     let faulty: usize = graph
         .iter()
@@ -757,6 +881,23 @@ fn page(
                                 (each.label())
                             }
                         }
+                    }
+                }
+                @if shown.compare.offered > 0 {
+                    div.range-row {
+                        span.range-label id="ranges-compare" { "Compare" }
+                        div.ranges role="group" aria-labelledby="ranges-compare" {
+                            a href=(view.with_compare(0).href())
+                                aria-current=[(view.compare == 0).then_some("page")] { "Off" }
+                            @for count in 1..=shown.compare.offered {
+                                a href=(view.with_compare(count).href())
+                                    aria-current=[(view.compare == count).then_some("page")]
+                                    title=(compare_title(count)) {
+                                    (count)
+                                }
+                            }
+                        }
+                        span.muted { "earlier periods" }
                     }
                 }
             }
@@ -848,6 +989,9 @@ fn page(
                         "Lines show the average reading. Shaded bands show the lowest and "
                         "highest."
                     }
+                    @if view.compare > 0 {
+                        " Dashed lines show earlier periods, fainter the earlier they are."
+                    }
                 }
                 @for measure in &graph.measures {
                     @let (name, unit) = measure_name(&measure.measure);
@@ -857,7 +1001,7 @@ fn page(
                             @if !unit.is_empty() { " (" (unit) ")" }
                         }
                         (chart::chart(graph, measure, &options))
-                        (summary(graph, measure, view.faults))
+                        (summary(graph, measure, view.faults, &shown.compare.graphs))
                     }
                 }
                 // The live site, open to anyone, offers no downloads.
@@ -891,10 +1035,32 @@ fn page(
     }
 }
 
+/// What a count in the Compare links does, for its tooltip.
+fn compare_title(count: usize) -> String {
+    if count == 1 {
+        "Compare with the period before".to_string()
+    } else {
+        format!("Compare with the {count} periods before")
+    }
+}
+
+/// A difference with its sign, such as `+3.2`, `−1.5` or `0`.
+fn signed(value: f64) -> String {
+    let text = decimal(value.abs());
+    if text == "0" {
+        text
+    } else if value > 0.0 {
+        format!("+{text}")
+    } else {
+        format!("−{text}")
+    }
+}
+
 /// Each sensor's latest reading, and its lowest, mean and highest over the
 /// range: the chart's values without hovering. With `faults`, how many
-/// faulty readings were left out.
-fn summary(graph: &Graph, measure: &Measure, faults: bool) -> Markup {
+/// faulty readings were left out. Under each sensor, the earlier periods it
+/// is compared with, and how its average now differs from theirs.
+fn summary(graph: &Graph, measure: &Measure, faults: bool, compared: &[Compared]) -> Markup {
     html! {
         div.scroll {
             table.summary {
@@ -906,6 +1072,9 @@ fn summary(graph: &Graph, measure: &Measure, faults: bool) -> Markup {
                         th.num title="Over the period shown" { "Low" }
                         th.num title="Over the period shown" { "Average" }
                         th.num title="Over the period shown" { "High" }
+                        @if !compared.is_empty() {
+                            th.num title="The average now, less the earlier period's" { "Change" }
+                        }
                         th.num title="Over the period shown" { "Readings" }
                         @if faults {
                             th.num title="Left out, over the period shown" { "Faulty" }
@@ -935,17 +1104,59 @@ fn summary(graph: &Graph, measure: &Measure, faults: bool) -> Markup {
                                     td.num { (decimal(range.low)) }
                                     td.num { (decimal(range.mean())) }
                                     td.num { (decimal(range.high)) }
+                                    @if !compared.is_empty() { td.num {} }
                                     td.num { (number(range.readings)) }
                                 },
                                 None => {
                                     td.num { "-" }
                                     td.num { "-" }
                                     td.num { "-" }
+                                    @if !compared.is_empty() { td.num {} }
                                     td.num { "0" }
                                 },
                             }
                             @if faults {
                                 td.num { (number(line.faults.len() as i64)) }
+                            }
+                        }
+                        // Each earlier period under its sensor, with how the
+                        // average now differs from its own.
+                        @for (age, each) in compared.iter().enumerate() {
+                            @let then = each
+                                .line(&measure.measure, &line.sensor)
+                                .and_then(|line| line.summary());
+                            @let key = format!(
+                                "line-key compared ago-{} s{}",
+                                age + 1,
+                                slot(graph, &line.sensor)
+                            );
+                            tr.compared {
+                                td { span class=(key) {} " " (each.label) }
+                                td.num {}
+                                td {}
+                                @match &then {
+                                    Some(then) => {
+                                        td.num { (decimal(then.low)) }
+                                        td.num { (decimal(then.mean())) }
+                                        td.num { (decimal(then.high)) }
+                                        td.num {
+                                            @if let Some(range) = &range {
+                                                (signed(range.mean() - then.mean()))
+                                            } @else {
+                                                "-"
+                                            }
+                                        }
+                                        td.num { (number(then.readings)) }
+                                    },
+                                    None => {
+                                        td.num { "-" }
+                                        td.num { "-" }
+                                        td.num { "-" }
+                                        td.num { "-" }
+                                        td.num { "0" }
+                                    },
+                                }
+                                @if faults { td.num {} }
                             }
                         }
                     }
@@ -1010,6 +1221,7 @@ fn close_up(site: Site, shown: &Shown, at: i64, graph: &Graph) -> Markup {
         at: Some(shown.date),
         end: None,
         faults: true,
+        compare: 0,
     };
     let mut faults: Vec<(&str, &str, &graphs::Fault)> = graph
         .measures
@@ -1219,6 +1431,7 @@ mod tests {
             at: None,
             end: None,
             faults: true,
+            compare: 0,
         };
         assert_eq!(
             view.csv_href("readings"),
@@ -1326,6 +1539,7 @@ mod tests {
             first: first_reading,
             last: last_reading,
             zone: "UTC-7".into(),
+            compare: Compare::default(),
         };
         // Read three minutes after the inside sensor's newest reading.
         let newest = Newest {
@@ -1566,6 +1780,7 @@ mod tests {
             first: 0,
             last: at + HOUR,
             zone: "UTC-7".into(),
+            compare: Compare::default(),
         };
         let html = close_up(Site::Review, &shown, at, &close_up_graph).into_string();
         assert!(html.contains(
