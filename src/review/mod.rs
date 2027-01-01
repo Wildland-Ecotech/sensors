@@ -7,6 +7,10 @@
 //! else: no History, which would show everything said in the channels, and
 //! no Analyze, which it does by itself. See [`Site`].
 //!
+//! Pages look like the main website, wildland.eco: its colors in
+//! `style.css` and its fonts, built in from `fonts/` and served under
+//! `/fonts/`.
+//!
 //! Pages are built on the server with maud and use plain HTML forms, so
 //! everything works without JavaScript. The only script is `chart.js`, which
 //! adds hover tooltips to the charts. A form posts to an action, which
@@ -30,7 +34,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use axum::Router;
-use axum::extract::State;
+use axum::extract::{Path as AxumPath, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -44,6 +48,23 @@ use crate::live::Status;
 
 const STYLE: &str = include_str!("style.css");
 const CHART_SCRIPT: &str = include_str!("chart.js");
+
+/// The main website's fonts, by the names `style.css` asks for them under
+/// `/fonts/`.
+const FONTS: [(&str, &[u8]); 3] = [
+    (
+        "RedHatDisplay-Bold.woff",
+        include_bytes!("fonts/RedHatDisplay-Bold.woff"),
+    ),
+    (
+        "ClashDisplay-Semibold.woff",
+        include_bytes!("fonts/ClashDisplay-Semibold.woff"),
+    ),
+    (
+        "Satoshi-Medium.woff",
+        include_bytes!("fonts/Satoshi-Medium.woff"),
+    ),
+];
 
 /// Which pages a server shows, and to whom.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +116,7 @@ pub fn run(db_path: &Path, port: u16) -> db::Result<()> {
         .merge(analyze::routes())
         .route("/style.css", get(style))
         .route("/chart.js", get(chart_script))
+        .route("/fonts/{name}", get(font))
         .fallback(not_found)
         .with_state(app);
 
@@ -130,6 +152,7 @@ pub async fn serve_live(listener: TcpListener, db_path: PathBuf, status: Status)
         .route("/up", get(up))
         .route("/style.css", get(style))
         .route("/chart.js", get(chart_script))
+        .route("/fonts/{name}", get(font))
         .fallback(not_found)
         .with_state(app);
     axum::serve(listener, router).await
@@ -243,6 +266,21 @@ async fn chart_script() -> impl IntoResponse {
         [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
         CHART_SCRIPT,
     )
+}
+
+/// A font of the main website. Browsers keep it for a week.
+async fn font(AxumPath(name): AxumPath<String>) -> Response {
+    match FONTS.iter().find(|(known, _)| *known == name) {
+        Some((_, bytes)) => (
+            [
+                (header::CONTENT_TYPE, "font/woff"),
+                (header::CACHE_CONTROL, "public, max-age=604800"),
+            ],
+            *bytes,
+        )
+            .into_response(),
+        None => PageError::not_found("There is no font here.").into_response(),
+    }
 }
 
 async fn not_found() -> PageError {

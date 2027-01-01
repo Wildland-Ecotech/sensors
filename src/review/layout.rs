@@ -1,9 +1,12 @@
-//! The page frame shared by every page, and small helpers for links and
-//! numbers.
+//! The page frame shared by every page, in the look of the main website,
+//! with its wordmark linking there, and small helpers for links and numbers.
 
 use maud::{DOCTYPE, Markup, html};
 
 use super::{Flash, Site};
+
+/// The main website, which the wordmark and the footer link to.
+const MAIN_SITE: &str = "https://wildland.eco/";
 
 /// How a page reloads itself.
 #[derive(Clone, Copy)]
@@ -39,6 +42,11 @@ fn frame(site: Site, title: &str, flash: &Flash, body: Markup, reload: Reload) -
         Site::Review => "sensors review",
         Site::Live => "sensors",
     };
+    // Beside the wordmark, as a section label.
+    let brand = match site {
+        Site::Review => "Sensors Review",
+        Site::Live => "Sensors",
+    };
     html! {
         (DOCTYPE)
         html lang="en" {
@@ -63,7 +71,10 @@ fn frame(site: Site, title: &str, flash: &Flash, body: Markup, reload: Reload) -
             body data-refresh=[follow_seconds(reload)] {
                 header {
                     nav {
-                        a.brand href="/" { (name) }
+                        a.wordmark href=(MAIN_SITE) aria-label="Wildland Ecotech Home Page" {
+                            "Wildland " span.eco { "Ecotech" }
+                        }
+                        a.brand href="/" { (brand) }
                         @if site == Site::Review {
                             a href="/" { "Overview" }
                             a href="/sensors" { "Sensors" }
@@ -92,8 +103,14 @@ fn frame(site: Site, title: &str, flash: &Flash, body: Markup, reload: Reload) -
                     // The AGPL asks for the source to be offered to everyone
                     // using it over a network.
                     footer {
-                        "Readings as the sensors post them to IRC. "
-                        a href=(env!("CARGO_PKG_REPOSITORY")) { "Source code" }
+                        p {
+                            "Readings as the sensors post them to IRC. "
+                            a href=(env!("CARGO_PKG_REPOSITORY")) { "Source code" }
+                        }
+                        p {
+                            "Wildland Ecotech is a 501(c)(3) nonprofit organization. "
+                            a href=(format!("{MAIN_SITE}donate")) { "Donate" }
+                        }
                     }
                 }
             }

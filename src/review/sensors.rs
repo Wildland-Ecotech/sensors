@@ -415,9 +415,9 @@ fn newest_readings(newest: &Newest) -> Markup {
             section.newest aria-label="Newest readings" {
                 @for sensor in &newest.sensors {
                     div.newest-sensor {
-                        div.newest-name {
-                            span class=(format!("line-key s{}", slot_among(&names, &sensor.sensor))) {}
-                            " " (sensor_name(&sensor.sensor))
+                        // Underlined in the sensor's color.
+                        div class=(format!("newest-name s{}", slot_among(&names, &sensor.sensor))) {
+                            (sensor_name(&sensor.sensor))
                         }
                         div.newest-values {
                             @for (measure, value) in &sensor.values {
