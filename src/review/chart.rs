@@ -6,6 +6,9 @@
 //! title. In a close-up of every reading, spikes are drawn as red dots at
 //! their values instead.
 //!
+//! A chart marks the warning levels its readings are past, freezing and
+//! heat, with a dashed line across it that explains itself when pointed at.
+//!
 //! A chart can zoom: the times below it link to the period one step in,
 //! holding or around each time, and
 //! each fault mark to a close-up around it. Each edge mark carries its faulty
@@ -26,7 +29,7 @@ use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime};
 use maud::{Markup, html};
 use serde_json::json;
 
-use crate::faults::Reason;
+use crate::faults::{Reason, Warning, warnings};
 use crate::graphs::{DAY, Graph, Line, MINUTE, Measure, Point, decimal, midnight, time_text};
 use crate::readings::HOUR;
 
@@ -260,6 +263,15 @@ pub fn chart(graph: &Graph, measure: &Measure, options: &Options<'_>) -> Markup 
     if !low.is_finite() || !high.is_finite() {
         return html! { p { "No " (name.to_lowercase()) " readings in this period." } };
     }
+    // The warning levels the lines, bands or dots are past. The axis
+    // reaches each, so its line shows even when every reading is past it.
+    let reached: Vec<&Warning> = warnings(&measure.measure)
+        .iter()
+        .filter(|warning| warning.reached(low, high))
+        .collect();
+    let (low, high) = reached.iter().fold((low, high), |(low, high), warning| {
+        (low.min(warning.level), high.max(warning.level))
+    });
     let (values, decimals) = value_ticks(low, high);
     let scale = Scale {
         start: graph.start,
@@ -274,9 +286,13 @@ pub fn chart(graph: &Graph, measure: &Measure, options: &Options<'_>) -> Markup 
         .zip(NaiveDate::from_ymd_opt(1, 1, 1))
         .map(|(zoom, sentinel)| zoom(midnight(sentinel)));
     let label = format!(
-        "{name} from {} to {}: {}",
+        "{name} from {} to {}: {}{}",
         time_text(graph.start, false),
         time_text(graph.end, false),
+        reached
+            .iter()
+            .map(|warning| format!("{}. ", warning_text(warning, unit)))
+            .collect::<String>(),
         measure
             .lines
             .iter()
@@ -329,12 +345,26 @@ pub fn chart(graph: &Graph, measure: &Measure, options: &Options<'_>) -> Markup 
                         }
                         // The script rescales this while it draws faults off the axis.
                         g.data {
+                            @for warning in &reached {
+                                line class=(format!("warning {}", warning.name)) x1="0" x2="1000"
+                                    y1=(format!("{:.1}", scale.y(warning.level)))
+                                    y2=(format!("{:.1}", scale.y(warning.level))) {}
+                            }
                             @for line in &measure.lines {
                                 @let paths = paths(line, graph.point_size, graph.gap, &scale);
                                 @let slot = slot(graph, &line.sensor);
                                 path class=(format!("band s{slot}")) d=(paths.band) {}
                                 path class=(format!("line s{slot}")) d=(paths.line) {}
                             }
+                        }
+                    }
+                    // Each warning line's level, at its left end, which
+                    // explains the line when pointed at or focused.
+                    @for warning in &reached {
+                        span class=(format!("warning-level {}", warning.name)) tabindex="0"
+                            style=(format!("top: {:.2}%", scale.y(warning.level) / SIZE * 100.0)) {
+                            (decimal(warning.level)) @if !unit.is_empty() { " " (unit) }
+                            span.warning-tip role="tooltip" { (warning_text(warning, unit)) }
                         }
                     }
                     @if !groups.is_empty() {
@@ -390,6 +420,16 @@ pub fn chart(graph: &Graph, measure: &Measure, options: &Options<'_>) -> Markup 
                 }
             }
         }
+    }
+}
+
+/// What a warning line is, such as `Freezing: readings below 32 °F`.
+fn warning_text(warning: &Warning, unit: &str) -> String {
+    let level = decimal(warning.level);
+    if unit.is_empty() {
+        format!("{} {level}", warning.explains)
+    } else {
+        format!("{} {level} {unit}", warning.explains)
     }
 }
 

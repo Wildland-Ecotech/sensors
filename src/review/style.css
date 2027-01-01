@@ -46,6 +46,7 @@
     --error-background: rgba(255, 138, 128, 0.15);
     --danger: #ff8a80;
     --caution: #ffd166;
+    --freezing: #7aa8f3;
     --caution-background: rgba(255, 209, 102, 0.1);
     /* Sensor colors, in order, checked for color blindness and for contrast
        on the page background. */
@@ -653,6 +654,72 @@ figure.chart {
     fill: var(--series);
     fill-opacity: 0.18;
     stroke: none;
+}
+
+/* A warning level the readings are past: a dashed line across the plot, in
+   blue for freezing and the caution color for heat, with its level at the
+   left end, clear of the newest readings. Pointing at the level, or
+   focusing it, explains the line. */
+.plot .warning {
+    fill: none;
+    stroke: var(--warning);
+    stroke-width: 2;
+    stroke-dasharray: 8 6;
+    vector-effect: non-scaling-stroke;
+}
+
+.freezing {
+    --warning: var(--freezing);
+}
+
+.heat {
+    --warning: var(--caution);
+}
+
+.warning-level {
+    position: absolute;
+    left: 0.4rem;
+    z-index: 1;
+    transform: translateY(-50%);
+    padding: 0 0.45rem;
+    border: 1px solid var(--warning);
+    border-radius: 10px;
+    background: var(--panel);
+    color: var(--warning);
+    font-size: 13px;
+    line-height: 1.5;
+    white-space: nowrap;
+    cursor: help;
+}
+
+.warning-level:focus-visible {
+    outline: 2px solid var(--link);
+    outline-offset: 2px;
+}
+
+.warning-tip {
+    position: absolute;
+    top: 50%;
+    left: calc(100% + 0.4rem);
+    transform: translateY(-50%);
+    padding: 0.3rem 0.6rem;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--panel);
+    box-shadow: 0 2px 12px rgba(0, 0, 0, 0.6);
+    color: var(--text);
+    font-size: 14px;
+    visibility: hidden;
+}
+
+.warning-level:hover .warning-tip,
+.warning-level:focus .warning-tip {
+    visibility: visible;
+}
+
+/* While chart.js stretches the lines, the levels would be out of place. */
+.rescaled .warning-level {
+    visibility: hidden;
 }
 
 /* Added by chart.js: a hairline at the nearest point, and every sensor's

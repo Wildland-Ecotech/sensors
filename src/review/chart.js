@@ -5,7 +5,8 @@
 // the pointer, or the arrow keys once a chart has focus. A chart that zooms
 // opens the period one step in where it is clicked, or at the point shown
 // when Enter is pressed: the calendar period holding that time, or the
-// rolling one around it. Its fault marks and times are links of their own.
+// rolling one around it. Its fault marks and times are links of their own,
+// and the levels of its warning lines explain themselves, without it.
 // Hovering or focusing a fault mark draws its faulty readings into the
 // chart as a dashed red line through their values, from the line's point
 // before them to the one after, stretching the chart's scale while it shows
@@ -245,6 +246,11 @@
         }
 
         plot.addEventListener("pointermove", function (event) {
+            // A warning line's level explains itself, without the tooltip.
+            if (event.target.closest(".warning-level")) {
+                hide();
+                return;
+            }
             var box = plot.getBoundingClientRect();
             if (box.width > 0) {
                 show(nearest(data.x, (event.clientX - box.left) / box.width));
@@ -252,8 +258,9 @@
         });
         plot.addEventListener("pointerleave", hide);
         plot.addEventListener("click", function (event) {
-            // Fault marks link to close-ups of their own.
-            if (event.target.closest("a")) {
+            // Fault marks link to close-ups of their own, and a warning
+            // line's level only explains the line.
+            if (event.target.closest("a, .warning-level")) {
                 return;
             }
             var box = plot.getBoundingClientRect();
@@ -384,6 +391,9 @@
         });
 
         plot.addEventListener("keydown", function (event) {
+            if (event.target.closest(".warning-level")) {
+                return;
+            }
             var last = data.x.length - 1;
             var moves = {
                 ArrowLeft: current - 1,
