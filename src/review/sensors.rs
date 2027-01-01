@@ -1424,7 +1424,27 @@ mod tests {
             ..GraphQuery::default()
         };
         assert_eq!(query.range(), Range::Year);
-        assert_eq!(GraphQuery::default().range(), Range::Week);
+        assert_eq!(GraphQuery::default().range(), Range::Hours24);
+        let rolling = GraphQuery {
+            range: Some("7d".into()),
+            end: Some("2026-11-03T13:42:00".into()),
+            around: Some("yesterday".into()),
+            compare: Some("3".into()),
+            ..GraphQuery::default()
+        };
+        assert_eq!(rolling.range(), Range::Days7);
+        assert_eq!(
+            rolling.end(),
+            Some(midnight(date(2026, 11, 3)) + 13 * HOUR + 42 * graphs::MINUTE)
+        );
+        assert_eq!(rolling.around(), None);
+        assert_eq!(rolling.compare(), 3);
+        let many = GraphQuery {
+            compare: Some("40".into()),
+            ..GraphQuery::default()
+        };
+        assert_eq!(many.compare(), MAX_COMPARED);
+        assert_eq!(GraphQuery::default().compare(), 0);
         let view = View {
             channel: "#greenhouse",
             range: Range::Day,
@@ -1461,6 +1481,42 @@ mod tests {
         };
         assert!(!hide.faults());
         assert!(GraphQuery::default().faults());
+
+        // A rolling period ends at a time, and keeps what it is compared
+        // with.
+        let noon = midnight(date(2026, 11, 2)) + 12 * HOUR;
+        let past = view.with_range(Range::Hours24).ending(Some(noon));
+        assert_eq!(
+            past.with_compare(2).href(),
+            "/sensors?channel=%23greenhouse&range=24h&end=2026-11-02T12:00:00&compare=2"
+        );
+        assert_eq!(
+            past.ending(None).href(),
+            "/sensors?channel=%23greenhouse&range=24h"
+        );
+        // Changing rows keeps the place in time: the day a rolling period
+        // ends on, and the end of a calendar period's day.
+        assert_eq!(
+            past.with_range(Range::Week).href(),
+            "/sensors?channel=%23greenhouse&range=week&at=2026-11-02"
+        );
+        assert_eq!(
+            view.at(Some(date(2026, 11, 2)))
+                .with_range(Range::Hours72)
+                .href(),
+            "/sensors?channel=%23greenhouse&range=72h&end=2026-11-03T00:00:00"
+        );
+        assert_eq!(
+            past.around_href(Range::Hour, noon),
+            "/sensors?channel=%23greenhouse&range=1h&around=2026-11-02T12:00:00"
+        );
+        // Everything has nothing before it to compare with.
+        assert_eq!(
+            view.with_range(Range::All).with_compare(2).href(),
+            "/sensors?channel=%23greenhouse&range=all"
+        );
+        assert_eq!(zoom_in(Range::Days7), Some(Range::Hours72));
+        assert_eq!(zoom_in(Range::Hour), None);
         assert_eq!(file_stem("#greenhouse"), "greenhouse");
         assert_eq!(file_stem("#"), "sensors");
     }
@@ -1488,6 +1544,101 @@ mod tests {
             midnight(date(2026, 11, 5)),
         );
         assert_eq!(period_name(&all), "Everything, 2025-03-09 to 2026-11-05");
+
+        // Rolling periods: the newest by its length, others by their end.
+        let last = midnight(date(2026, 11, 5)) + 13 * HOUR;
+        let shown = |period: Period| Shown {
+            channel: "#greenhouse".into(),
+            period,
+            date: date(2026, 11, 5),
+            first: 0,
+            last,
+            zone: "UTC-7".into(),
+            compare: Compare::default(),
+        };
+        assert_eq!(
+            shown_name(&shown(Period::newest(Range::Hours24, last))),
+            "Past 24 hours"
+        );
+        assert_eq!(
+            shown_name(&shown(Period::newest(Range::Hour, last))),
+            "Past hour"
+        );
+        let earlier = Period::ending(Range::Hours24, midnight(date(2026, 11, 3)));
+        assert_eq!(
+            shown_name(&shown(earlier)),
+            "24 hours ending 2026-11-03 00:00"
+        );
+        assert_eq!(
+            shown_name(&shown(at(Range::Year, date(2026, 11, 5)))),
+            "2026"
+        );
+    }
+
+    #[test]
+    fn finds_the_periods_to_compare_with() {
+        let first = midnight(date(2026, 11, 1));
+        let last = midnight(date(2026, 11, 5)) + 13 * HOUR;
+        let spans = |period: &Period| -> Vec<String> {
+            earlier_periods(period, first, last)
+                .iter()
+                .map(|earlier| {
+                    format!(
+                        "{} to {}",
+                        time_text(earlier.start, false),
+                        time_text(earlier.end, false)
+                    )
+                })
+                .collect()
+        };
+        // Days back to the first reading, each ending where the next starts.
+        let day = Period::ending(Range::Hours24, midnight(date(2026, 11, 5)));
+        assert_eq!(
+            spans(&day),
+            [
+                "2026-11-03 00:00 to 2026-11-04 00:00",
+                "2026-11-02 00:00 to 2026-11-03 00:00",
+                "2026-11-01 00:00 to 2026-11-02 00:00",
+            ]
+        );
+        // Never more than the most a chart compares.
+        assert_eq!(
+            earlier_periods(&Period::newest(Range::Hour, last), first, last).len(),
+            MAX_COMPARED
+        );
+        // Calendar periods, by their dates.
+        let thursday = Period::containing(Range::Day, date(2026, 11, 5), first, last);
+        assert_eq!(spans(&thursday).len(), 4);
+        assert_eq!(spans(&thursday)[0], "2026-11-04 00:00 to 2026-11-05 00:00");
+        let november = Period::containing(Range::Month, date(2026, 11, 5), first, last);
+        assert!(spans(&november).is_empty());
+        let all = Period::containing(Range::All, date(2026, 11, 5), first, last);
+        assert!(spans(&all).is_empty());
+
+        assert_eq!(earlier_words(graphs::DAY), "1 day earlier");
+        assert_eq!(earlier_words(6 * graphs::DAY), "6 days earlier");
+        assert_eq!(earlier_words(HOUR), "1 hour earlier");
+        assert_eq!(earlier_words(3 * HOUR), "3 hours earlier");
+        assert_eq!(signed(3.2), "+3.2");
+        assert_eq!(signed(-1.488), "−1.488");
+        assert_eq!(signed(0.0), "0");
+        assert_eq!(compare_title(1), "Compare with the period before");
+        assert_eq!(compare_title(3), "Compare with the 3 periods before");
+    }
+
+    #[test]
+    fn warns_when_a_sensor_goes_silent() {
+        assert_eq!(staleness(0), None);
+        assert_eq!(staleness(graphs::MINUTE), None);
+        assert_eq!(staleness(graphs::MINUTE + 1), Some("late"));
+        assert_eq!(staleness(5 * graphs::MINUTE), Some("late"));
+        assert_eq!(staleness(5 * graphs::MINUTE + 1), Some("stopped"));
+        assert_eq!(silence(30_000), "just now");
+        assert_eq!(silence(graphs::MINUTE), "just now");
+        assert_eq!(silence(graphs::MINUTE + 1), "No readings for 1 minute");
+        assert_eq!(silence(3 * graphs::MINUTE), "No readings for 3 minutes");
+        assert_eq!(silence(2 * HOUR), "No readings for 2 hours");
+        assert_eq!(silence(72 * HOUR), "No readings for 3 days");
     }
 
     #[test]
@@ -1559,25 +1710,45 @@ mod tests {
             &newest,
         )
         .into_string();
-        assert!(html.contains(
-            r#"<div class="newest-name"><span class="line-key s1"></span> inside</div>"#
-        ));
+        assert!(html.contains(r#"<div class="newest-name s1">inside</div>"#));
         assert!(html.contains(
             r#"<span title="Temperature"><strong>51.44</strong> °F</span><span title="Humidity"><strong>49.6</strong> % RH</span>"#
         ));
-        assert!(html.contains("2026-11-04 01:00 · 3 minutes ago"));
+        // The review's logs are always old, so it warns of no silence.
+        assert!(
+            html.contains(r#"2026-11-04 01:00 · <span class="newest-age">3 minutes ago</span>"#)
+        );
+        assert!(html.contains(r#"<div class="newest-sensor">"#));
+        assert!(!html.contains("data-now") && !html.contains("data-at"));
         assert!(html.contains(r#"<h2 class="period-name">2026</h2>"#));
         assert!(html.contains(
             r#"<a href="/sensors?channel=%23greenhouse&amp;range=year&amp;at=2025-12-31" rel="prev">← Earlier</a>"#
         ));
         assert!(html.contains(r#"<span class="muted">Later →</span>"#));
         assert!(!html.contains(">Newest<"), "the newest period is shown");
-        assert!(html.contains(r#"title="The last reading in this period">Last</th>"#));
-        assert!(html.contains("<h1>Sensors in #greenhouse</h1>"));
+        assert!(html.contains(r#"title="The last reading in this period">Latest</th>"#));
+        assert!(html.contains("<h1>Greenhouse Sensors</h1>"));
+        assert!(
+            !html.contains("restoration-scale"),
+            "only the live site introduces itself"
+        );
+        assert!(html.contains(", UTC-7</p>"));
+        // The rolling ranges, then the calendar ones, and nothing to compare
+        // with in this fixture.
+        assert!(html.contains(r#"<span class="range-label" id="ranges-past">Past</span>"#));
+        assert!(
+            html.contains(r#"<a href="/sensors?channel=%23greenhouse&amp;range=24h">24 hours</a>"#)
+        );
+        assert!(!html.contains("ranges-compare"));
         assert!(html.contains(r#"<a href="/sensors?channel=%23greenhouse&amp;range=year" aria-current="page">Year</a>"#));
         assert!(html.contains(r#"<a href="/sensors?channel=%23greenhouse&amp;range=day">Day</a>"#));
         assert!(html.contains("<h2>Temperature (°F)</h2>"));
-        assert!(html.contains("Each line is the mean of every 12 hours of readings"));
+        assert!(
+            html.contains(
+                "Lines show the average reading. Shaded bands show the lowest and highest."
+            )
+        );
+        assert!(!html.contains("Dashed lines"));
         assert!(html.contains(r#"<td class="num">51.44</td><td>2026-11-04 01:00</td>"#));
         assert!(html.contains(r#"<td class="num">50.76</td><td class="num">51.26</td><td class="num">51.76</td><td class="num">2</td>"#));
         assert!(html.contains("points=hours"));
@@ -1588,7 +1759,7 @@ mod tests {
         assert!(html.contains("Every reading can be downloaded for a month or less."));
         assert!(!html.contains("<select"), "one channel needs no menu");
 
-        assert!(html.contains("1 faulty reading flagged."));
+        assert!(html.contains("1 faulty reading left out, marked in red."));
         assert!(html.contains(
             r#"<a href="/sensors?channel=%23greenhouse&amp;range=year&amp;faults=hide">Hide them</a>"#
         ));
@@ -1673,10 +1844,237 @@ mod tests {
         assert!(one_day.contains(r#"<span aria-current="page">Wednesday, June 11</span>"#));
 
         let none = page(Site::Review, &[], None, None, &Newest::default()).into_string();
-        assert!(none.contains("No sensor readings yet."));
+        assert!(none.contains("No readings yet."));
         assert!(none.contains("sensors analyze"));
         let live = page(Site::Live, &[], None, None, &Newest::default()).into_string();
         assert!(live.contains("within seconds") && !live.contains("Analyze"));
+        assert!(live.contains("restoration-scale sensor network"));
+    }
+
+    /// A year's graph of one temperature point for the inside sensor, at a
+    /// time, and the first reading and the time of the newest.
+    fn year_graph(at: i64, value: f64) -> Graph {
+        Graph {
+            start: at - 365 * graphs::DAY,
+            end: at + HOUR,
+            point_size: 12 * HOUR,
+            gap: 12 * HOUR,
+            sensors: vec!["inside".into(), "outside".into()],
+            measures: vec![Measure {
+                measure: "temp".into(),
+                lines: vec![Line {
+                    sensor: "inside".into(),
+                    points: vec![Point {
+                        at,
+                        readings: 2,
+                        total: value * 2.0,
+                        low: value - 0.5,
+                        high: value + 0.5,
+                    }],
+                    faults: vec![],
+                    latest: Some((at, value)),
+                }],
+            }],
+        }
+    }
+
+    #[test]
+    fn shows_rolling_periods_and_the_live_site() {
+        // 2026-11-04 01:00 as the logs show times, 08:00 UTC.
+        let last = 1_793_754_000_000;
+        let graph = year_graph(last, 51.26);
+        let channels = ["#greenhouse".to_string()];
+        let rolling = |period: Period| Shown {
+            channel: "#greenhouse".into(),
+            period,
+            date: date(2026, 11, 4),
+            first: midnight(date(2025, 3, 9)),
+            last,
+            zone: "Mountain Time".into(),
+            compare: Compare::default(),
+        };
+        // Read three minutes after the inside sensor's newest reading.
+        let newest = Newest {
+            now: last + 7 * HOUR + 3 * graphs::MINUTE,
+            sensors: vec![NewestSensor {
+                sensor: "inside".into(),
+                at: last + 7 * HOUR,
+                local: "2026-11-04 01:00".into(),
+                values: vec![("temp".into(), 51.26)],
+            }],
+        };
+
+        // The past 24 hours end with the newest reading's point, at 01:02.
+        let shown = rolling(Period::newest(Range::Hours24, last));
+        let html = page(
+            Site::Live,
+            &channels,
+            Some((&shown, None, true)),
+            Some(&graph),
+            &newest,
+        )
+        .into_string();
+        assert!(html.contains(r#"<h2 class="period-name">Past 24 hours</h2>"#));
+        assert!(html.contains(
+            r#"<a href="/sensors?channel=%23greenhouse&amp;range=24h" aria-current="page">24 hours</a>"#
+        ));
+        assert!(html.contains(
+            r#"<a href="/sensors?channel=%23greenhouse&amp;range=24h&amp;end=2026-11-03T01:02:00" rel="prev">← Earlier</a>"#
+        ));
+        assert!(html.contains(r#"<span class="muted">Later →</span>"#));
+        assert!(!html.contains(">Newest<"), "the newest period is shown");
+        // Zooming in to the hour around a time, with no breadcrumbs.
+        assert!(html.contains(
+            r#"data-zoom="/sensors?channel=%23greenhouse&amp;range=1h&amp;around=0001-01-01T00:00:00""#
+        ));
+        assert!(!html.contains(r#"class="crumbs""#));
+        // From the newest period, a calendar range shows its newest too.
+        assert!(html.contains(r#"<a href="/sensors?channel=%23greenhouse&amp;range=day">Day</a>"#));
+        assert!(html.contains(", Mountain Time</p>"));
+
+        // The live site says what it is, warns of a silent sensor, and
+        // offers no downloads.
+        assert!(html.contains("<h1>Greenhouse Sensors</h1>"));
+        assert!(
+            html.contains("Live temperature and humidity from the Wildland Ecotech greenhouse")
+        );
+        assert!(html.contains("restoration-scale sensor network"));
+        assert!(html.contains(&format!(r#"data-now="{}""#, newest.now)));
+        assert!(html.contains(&format!(
+            r#"<div class="newest-sensor late" data-at="{}">"#,
+            last + 7 * HOUR
+        )));
+        assert!(html.contains(r#"<span class="newest-age">No readings for 3 minutes</span>"#));
+        assert!(!html.contains("<h2>Download</h2>") && !html.contains("sensors.csv"));
+
+        // Six minutes on, the sensor has stopped.
+        let stopped = Newest {
+            now: newest.now + 3 * graphs::MINUTE,
+            ..newest
+        };
+        let html = page(
+            Site::Live,
+            &channels,
+            Some((&shown, None, true)),
+            Some(&graph),
+            &stopped,
+        )
+        .into_string();
+        assert!(html.contains(r#"<div class="newest-sensor stopped""#));
+        assert!(html.contains("No readings for 6 minutes"));
+
+        // An earlier day, with the newest a link away, in the review.
+        let earlier = rolling(Period::ending(Range::Hours24, midnight(date(2026, 11, 2))));
+        let html = page(
+            Site::Review,
+            &channels,
+            Some((&earlier, None, true)),
+            Some(&graph),
+            &Newest::default(),
+        )
+        .into_string();
+        assert!(html.contains(r#"<h2 class="period-name">24 hours ending 2026-11-02 00:00</h2>"#));
+        assert!(html.contains(r#"end=2026-11-01T00:00:00" rel="prev">← Earlier</a>"#));
+        assert!(html.contains(r#"end=2026-11-03T00:00:00" rel="next">Later →</a>"#));
+        assert!(
+            html.contains(r#"<a href="/sensors?channel=%23greenhouse&amp;range=24h">Newest</a>"#)
+        );
+        // Other ranges keep its end, and calendar ones its last day.
+        assert!(html.contains(
+            r#"<a href="/sensors?channel=%23greenhouse&amp;range=7d&amp;end=2026-11-02T00:00:00">7 days</a>"#
+        ));
+        assert!(html.contains(
+            r#"<a href="/sensors?channel=%23greenhouse&amp;range=week&amp;at=2026-11-01">Week</a>"#
+        ));
+        assert!(html.contains("<h2>Download</h2>"));
+        assert!(html.contains("range=24h&amp;end=2026-11-02T00:00:00&amp;points=readings"));
+
+        // The hour shows every reading, and is the last step in.
+        let hour = rolling(Period::newest(Range::Hour, last));
+        let every = Graph {
+            point_size: 1,
+            gap: 2 * graphs::MINUTE,
+            ..year_graph(last, 51.26)
+        };
+        let html = page(
+            Site::Review,
+            &channels,
+            Some((&hour, None, true)),
+            Some(&every),
+            &Newest::default(),
+        )
+        .into_string();
+        assert!(html.contains(r#"<h2 class="period-name">Past hour</h2>"#));
+        assert!(html.contains("Lines show every reading."));
+        assert!(!html.contains("data-zoom"));
+    }
+
+    #[test]
+    fn compares_a_period_with_earlier_ones() {
+        // 2026-11-04 01:00 as the logs show times.
+        let last = 1_793_754_000_000;
+        let graph = year_graph(last, 51.26);
+        let channels = ["#greenhouse".to_string()];
+        let first = midnight(date(2023, 3, 9));
+        let shown = Shown {
+            channel: "#greenhouse".into(),
+            period: Period::containing(Range::Year, date(2026, 11, 4), first, last),
+            date: date(2026, 11, 4),
+            first,
+            last,
+            zone: "UTC-7".into(),
+            compare: Compare {
+                offered: 3,
+                graphs: vec![Compared {
+                    label: "2025".into(),
+                    shift: 365 * graphs::DAY,
+                    graph: year_graph(last - 365 * graphs::DAY, 48.26),
+                }],
+            },
+        };
+        let html = page(
+            Site::Review,
+            &channels,
+            Some((&shown, None, true)),
+            Some(&graph),
+            &Newest::default(),
+        )
+        .into_string();
+        // As many counts as there are earlier periods, the one shown marked.
+        assert!(html.contains(r#"<span class="range-label" id="ranges-compare">Compare</span>"#));
+        assert!(
+            html.contains(r#"<a href="/sensors?channel=%23greenhouse&amp;range=year">Off</a>"#)
+        );
+        assert!(html.contains(
+            r#"<a href="/sensors?channel=%23greenhouse&amp;range=year&amp;compare=1" aria-current="page" title="Compare with the period before">1</a>"#
+        ));
+        assert!(html.contains(
+            r#"<a href="/sensors?channel=%23greenhouse&amp;range=year&amp;compare=3" title="Compare with the 3 periods before">3</a>"#
+        ));
+        assert!(!html.contains("compare=4"));
+        // Other links keep the comparison.
+        assert!(
+            html.contains(
+                r#"range=year&amp;at=2025-12-31&amp;compare=1" rel="prev">← Earlier</a>"#
+            )
+        );
+        assert!(html.contains(
+            r#"<a href="/sensors?channel=%23greenhouse&amp;range=24h&amp;compare=1">24 hours</a>"#
+        ));
+        // The chart and its note.
+        assert!(html.contains("Dashed lines show earlier periods"));
+        assert!(html.contains(r#"<span class="line-key compared ago-1"></span>2025"#));
+        assert!(html.contains(r#"class="line compared ago-1 s1""#));
+        // The table: the earlier year under its sensor, and how much higher
+        // the average is now.
+        assert!(html.contains(r#">Change</th>"#));
+        assert!(html.contains(
+            r#"<tr class="compared"><td><span class="line-key compared ago-1 s1"></span> 2025</td><td class="num"></td><td></td><td class="num">47.76</td><td class="num">48.26</td><td class="num">48.76</td><td class="num">+3</td><td class="num">2</td><td class="num"></td></tr>"#
+        ));
+        // The sensor's own row has no change.
+        assert!(html.contains(
+            r#"<td class="num">51.76</td><td class="num"></td><td class="num">2</td><td class="num">0</td></tr>"#
+        ));
     }
 
     #[test]
@@ -1788,7 +2186,9 @@ mod tests {
         ));
         assert!(html.contains(r#">Wednesday, November 4</a>"#));
         assert!(html.contains(r#"<span aria-current="page">Close-up</span>"#));
-        assert!(html.contains("Every reading from 23:00:00 to 01:00:00"));
+        assert!(html.contains("<h1>Greenhouse Sensors</h1>"));
+        assert!(html.contains("Every reading from 23:00:00 to 01:00:00, UTC-7</p>"));
+        assert!(html.contains("Faulty readings are left out of the lines and shown in red."));
         assert!(html.contains(
             r#"href="/sensors/close-up?channel=%23greenhouse&amp;at=2026-11-03T23:00:00" rel="prev""#
         ));

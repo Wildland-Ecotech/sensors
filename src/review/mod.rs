@@ -349,6 +349,33 @@ mod tests {
     }
 
     #[test]
+    fn names_time_zones_as_people_do() {
+        assert_eq!(zone_words("America/Denver"), "Mountain Time");
+        assert_eq!(zone_words("America/Los_Angeles"), "Pacific Time");
+        assert_eq!(zone_words("UTC"), "UTC");
+        // Zones without a name here go by their place.
+        assert_eq!(zone_words("Europe/Berlin"), "Berlin time");
+        assert_eq!(
+            zone_words("America/Argentina/Buenos_Aires"),
+            "Buenos Aires time"
+        );
+    }
+
+    #[tokio::test]
+    async fn serves_the_main_websites_fonts() {
+        for (name, _) in FONTS {
+            let answer = font(AxumPath(name.to_string())).await;
+            assert_eq!(answer.status(), StatusCode::OK, "{name}");
+            assert_eq!(
+                answer.headers()[header::CONTENT_TYPE].to_str().unwrap(),
+                "font/woff"
+            );
+        }
+        let missing = font(AxumPath("Other.woff".to_string())).await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
     fn treats_blank_fields_as_missing() {
         assert_eq!(filled(&Some("  ".into())), None);
         assert_eq!(filled(&Some(" x ".into())), Some("x"));

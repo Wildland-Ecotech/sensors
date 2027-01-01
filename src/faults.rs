@@ -192,6 +192,21 @@ mod tests {
         spike: 10.0,
     };
 
+    #[test]
+    fn warns_of_freezing_and_heat() {
+        let [freezing, heat] = warnings("temp") else {
+            panic!("temperature has two warning levels");
+        };
+        assert_eq!((freezing.name, freezing.level), ("freezing", 32.0));
+        assert_eq!((heat.name, heat.level), ("heat", 100.0));
+        // Past a level, not at it.
+        assert!(freezing.reached(31.9, 60.0));
+        assert!(!freezing.reached(32.0, 60.0));
+        assert!(heat.reached(60.0, 100.1));
+        assert!(!heat.reached(60.0, 100.0));
+        assert!(warnings("humid").is_empty());
+    }
+
     /// Readings 30 seconds apart.
     fn every_30s(values: &[f64]) -> Vec<(i64, f64)> {
         values

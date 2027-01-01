@@ -1020,6 +1020,119 @@ mod tests {
         );
     }
 
+    fn line(sensor: &str, points: Vec<Point>) -> Line {
+        Line {
+            sensor: sensor.into(),
+            points,
+            faults: vec![],
+            latest: None,
+        }
+    }
+
+    #[test]
+    fn marks_the_warning_levels_readings_are_past() {
+        let drawn = |low: f64, high: f64| {
+            let graph = graph(vec![line(
+                "inside",
+                vec![point(nov(3, 0, 0), low), point(nov(3, 1, 0), high)],
+            )]);
+            chart(&graph, &graph.measures[0], &Options::flags(true)).into_string()
+        };
+
+        // Between the levels, no lines.
+        let mild = drawn(50.0, 60.0);
+        assert!(!mild.contains("warning"));
+
+        // A band reaching below freezing: 30 is drawn from 29 to 31.
+        let cold = drawn(30.0, 60.0);
+        assert!(cold.contains(r#"<line class="warning freezing" x1="0" x2="1000""#));
+        assert!(cold.contains(r#"<span class="warning-level freezing" tabindex="0""#));
+        assert!(cold.contains(
+            r#"<span class="warning-tip" role="tooltip">Freezing: readings below 32 °F</span>"#
+        ));
+        assert!(!cold.contains("warning heat"));
+        assert!(cold.contains("10:00: Freezing: readings below 32 °F. inside 29 to 61"));
+
+        // A band reaching above 100: 99.5 is drawn up to 100.5.
+        let hot = drawn(60.0, 99.5);
+        assert!(hot.contains(r#"<line class="warning heat" x1="0" x2="1000""#));
+        assert!(hot.contains("Heat warning: readings above 100 °F"));
+        assert!(!hot.contains("warning freezing"));
+
+        // With every reading below freezing, the axis reaches up to the
+        // level, so its line still shows.
+        let frozen = drawn(10.0, 20.0);
+        assert!(frozen.contains(r#"<line class="warning freezing""#));
+        assert!(frozen.contains(">35</span>"));
+
+        // Other measures have no levels.
+        let humid = Graph {
+            measures: vec![Measure {
+                measure: "humid".into(),
+                lines: vec![line("inside", vec![point(nov(3, 0, 0), 20.0)])],
+            }],
+            ..graph(vec![])
+        };
+        let html = chart(&humid, &humid.measures[0], &Options::flags(true)).into_string();
+        assert!(!html.contains("warning"));
+    }
+
+    #[test]
+    fn draws_earlier_periods_as_dashed_lines_with_their_differences() {
+        let graph = graph(vec![line(
+            "inside",
+            vec![point(nov(3, 0, 0), 50.0), point(nov(3, 1, 0), 60.0)],
+        )]);
+        // The day before, moved a day along.
+        let compared = [Compared {
+            label: "1 day earlier".into(),
+            shift: DAY,
+            graph: Graph {
+                start: nov(2, 0, 0),
+                end: nov(2, 10, 0),
+                ..self::graph(vec![line(
+                    "inside",
+                    vec![point(nov(2, 0, 0), 40.0), point(nov(2, 1, 0), 70.0)],
+                )])
+            },
+        }];
+        let options = Options {
+            faults: true,
+            zoom: None,
+            close_up: None,
+            compared: &compared,
+        };
+        let html = chart(&graph, &graph.measures[0], &options).into_string();
+        assert!(html.contains(r#"<span class="line-key compared ago-1"></span>1 day earlier"#));
+        // Under the hours it is compared with, in its sensor's color.
+        assert!(html.contains(r#"<path d="M50.0,"#));
+        assert!(html.contains(r#"class="line compared ago-1 s1""#));
+        // The axis holds its values too.
+        assert!(html.contains(">40</span>") && html.contains(">70</span>"));
+        // For the tooltip: its values, and how much higher the chart's own
+        // line is now.
+        assert!(html.contains("&quot;name&quot;:&quot;inside, 1 day earlier&quot;"));
+        assert!(html.contains("&quot;ago&quot;:1"));
+        assert!(html.contains("&quot;mean&quot;:[40.0,70.0]"));
+        assert!(html.contains("&quot;change&quot;:[10.0,-10.0]"));
+
+        let plain = chart(&graph, &graph.measures[0], &Options::flags(true)).into_string();
+        assert!(!plain.contains("compared"));
+    }
+
+    #[test]
+    fn finds_the_point_nearest_a_time() {
+        let line = line(
+            "inside",
+            vec![point(nov(3, 0, 0), 50.0), point(nov(3, 1, 0), 60.0)],
+        );
+        assert_eq!(mean_near(&line, nov(3, 1, 0), 0), Some(60.0));
+        assert_eq!(mean_near(&line, nov(3, 0, 0) + 30_000, 0), None);
+        assert_eq!(mean_near(&line, nov(3, 0, 0) + 30_000, MINUTE), Some(50.0));
+        assert_eq!(mean_near(&line, nov(3, 0, 59), MINUTE), Some(60.0));
+        assert_eq!(mean_near(&line, nov(3, 5, 0), MINUTE), None);
+    }
+
     #[test]
     fn flags_faulty_readings_at_the_edge_they_lie_beyond() {
         let fault = |at: i64, value: f64, reason: &str| Fault {

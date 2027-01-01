@@ -938,6 +938,93 @@ mod tests {
     }
 
     #[test]
+    fn finds_rolling_periods_and_their_neighbors() {
+        let span = |period: Period| {
+            format!(
+                "{} to {}",
+                time_text(period.start, false),
+                time_text(period.end, false)
+            )
+        };
+        // The newest reading at 13:41:30 on Thursday 2026-11-05.
+        let first = midnight(day(3, 9));
+        let last = midnight(day(11, 5)) + 13 * HOUR + 41 * MINUTE + 30_000;
+
+        // Ending with the newest reading, at the end of its point.
+        let newest = Period::newest(Range::Hours24, last);
+        assert_eq!(span(newest), "2026-11-04 13:42 to 2026-11-05 13:42");
+        assert_eq!(newest.point_size(), 2 * MINUTE);
+        assert_eq!(
+            span(Period::newest(Range::Hours72, last)),
+            "2026-11-02 13:45 to 2026-11-05 13:45"
+        );
+        assert_eq!(
+            span(Period::newest(Range::Days30, last)),
+            "2026-10-06 14:00 to 2026-11-05 14:00"
+        );
+        assert_eq!(
+            span(Period::newest(Range::Days365, last)),
+            "2025-11-06 00:00 to 2026-11-06 00:00"
+        );
+
+        // The hour shows every reading, and ends just after the newest.
+        let hour = Period::newest(Range::Hour, last);
+        assert_eq!((hour.start, hour.end), (last + 1 - HOUR, last + 1));
+        assert_eq!(hour.point_size(), 1);
+
+        // Earlier and later by the period's length, as far as the readings go.
+        assert_eq!(newest.earlier_end(first), Some(newest.start));
+        assert_eq!(newest.later_end(last), None);
+        let before = Period::ending(Range::Hours24, newest.start);
+        assert_eq!(span(before), "2026-11-03 13:42 to 2026-11-04 13:42");
+        assert_eq!(before.later_end(last), Some(newest.end));
+        assert_eq!(
+            Period::newest(Range::Days365, last).earlier_end(first),
+            None
+        );
+        // Calendar periods step by date instead.
+        let week = Period::containing(Range::Week, day(11, 5), first, last);
+        assert_eq!(week.earlier_end(first), None);
+        assert_eq!(week.later_end(last), None);
+
+        // A rolling period for a date ends with that day.
+        assert_eq!(
+            span(Period::containing(Range::Hours24, day(11, 5), first, last)),
+            "2026-11-05 00:00 to 2026-11-06 00:00"
+        );
+
+        assert_eq!(Range::parse("24h"), Some(Range::Hours24));
+        assert_eq!(Range::parse("1h"), Some(Range::Hour));
+        assert_eq!(Range::Hours72.span(), Some(3 * DAY));
+        assert_eq!(Range::Week.span(), None);
+        assert!(Range::Days30.readings_downloadable());
+        assert!(!Range::Days365.readings_downloadable());
+    }
+
+    #[test]
+    fn shows_every_reading_in_the_rolling_hour() {
+        let (_root, conn, offsets) = setup("graphs-rolling-hour");
+        // The newest reading, at 15:10:00.
+        let last = midnight(day(11, 3)) + 15 * HOUR + 10 * MINUTE;
+        let period = Period::newest(Range::Hour, last);
+        let graph = Graph::build(&conn, "#greenhouse", &period, &offsets, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!((graph.point_size, graph.gap), (1, 2 * MINUTE));
+        // The readings at 13:46 and 13:47 are over an hour before.
+        let inside: Vec<String> = graph
+            .measures
+            .iter()
+            .filter(|measure| measure.measure == "temp")
+            .flat_map(|measure| &measure.lines)
+            .filter(|line| line.sensor == "inside")
+            .flat_map(|line| &line.points)
+            .map(|point| format!("{} {}", time_text(point.at, true), decimal(point.mean())))
+            .collect();
+        assert_eq!(inside, ["2026-11-03 15:10:00 70"]);
+    }
+
+    #[test]
     fn picks_point_sizes_for_each_range() {
         assert_eq!(point_size(DAY), 2 * MINUTE);
         assert_eq!(point_size(7 * DAY), 15 * MINUTE);

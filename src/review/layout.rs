@@ -199,7 +199,27 @@ mod tests {
         )
         .into_string();
         assert!(live.contains("<title>Sensors · sensors</title>"));
-        assert!(live.contains(r#"<a class="brand" href="/">sensors</a></nav>"#));
+        // The main website's wordmark, then this site's name, and no other
+        // pages.
+        assert!(live.contains(
+            r#"<a class="wordmark" href="https://wildland.eco/" aria-label="Wildland Ecotech Home Page">Wildland <span class="eco">Ecotech</span></a>"#
+        ));
+        assert!(live.contains(r#"<a class="brand" href="/">Sensors</a></nav>"#));
+        assert!(live.contains("Sensors is open source."));
+        assert!(live.contains(r#"<a href="https://wildland.eco/donate">Donate</a>"#));
+        let review = frame(
+            Site::Review,
+            "Sensors",
+            &Flash::default(),
+            html! {},
+            Reload::Never,
+        )
+        .into_string();
+        assert!(review.contains(r#"<a class="brand" href="/">Sensors Review</a>"#));
+        assert!(
+            !review.contains("Donate"),
+            "only the live site has a footer"
+        );
         assert!(!live.contains("/history") && !live.contains("/analyze"));
         assert!(
             live.contains(
